@@ -8,6 +8,7 @@ from google import genai
 from pydantic import BaseModel
 
 FEED_URL = "https://verniman.blogspot.com/feeds/posts/default?alt=json&max-results=1"
+BLOG_URL = "https://verniman.blogspot.com/"
 PST = ZoneInfo("America/Los_Angeles")
 
 
@@ -45,18 +46,20 @@ class RoadmapData(BaseModel):
 
 def fetch_latest_post() -> tuple[str, str]:
     headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-        "Accept": "application/json, text/html;q=0.9,*/*;q=0.8",
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/131.0.0.0 Safari/537.36"
+        ),
     }
-    title = "Latest Verniman Post"
+    title = "Latest Vern Post"
     raw_html = ""
 
-    # 1. Try Blogger JSON feed first
+    # 1. Try Blogger JSON feed first (10s timeout)
     try:
-        resp = requests.get(FEED_URL, headers=headers, timeout=20)
+        resp = requests.get(FEED_URL, headers=headers, timeout=10)
         resp.raise_for_status()
-        data = resp.json()
-        entries = data.get("feed", {}).get("entry", [])
+        entries = resp.json().get("feed", {}).get("entry", [])
         if entries:
             entry = entries[0]
             title = entry.get("title", {}).get("$t", title)
@@ -65,33 +68,34 @@ def fetch_latest_post() -> tuple[str, str]:
                 or entry.get("summary", {}).get("$t", "")
             )
     except Exception as err:
-        print(f"JSON feed fallback triggered: {err}")
+        print(f"JSON feed skipped: {err}")
 
-    # 2. Fallback to main page HTML if feed had no body text
+    # 2. Fast string-index fallback (avoids slow regexes on full HTML)
     if len(raw_html.strip()) < 100:
-        resp = requests.get("https://verniman.blogspot.com/", headers=headers, timeout=20)
+        resp = requests.get(BLOG_URL, headers=headers, timeout=10)
         resp.raise_for_status()
         page_html = resp.text
-        # Remove <head>, <script>, and <style> BEFORE slicing so header CSS doesn't eat the slice
-        page_html = re.sub(r"<head[^>]*>.*?</head>", " ", page_html, flags=re.DOTALL | re.IGNORECASE)
-        page_html = re.sub(r"<script[^>]*>.*?</script>", " ", page_html, flags=re.DOTALL | re.IGNORECASE)
-        page_html = re.sub(r"<style[^>]*>.*?</style>", " ", page_html, flags=re.DOTALL | re.IGNORECASE)
 
-        # Anchor right at the first post body or "Outlook"
-        match = re.search(r"(post-body|Outlook\s+\d{1,2}/\d{1,2})", page_html, flags=re.IGNORECASE)
-        start_idx = match.start() if match else 0
-        raw_html = page_html[start_idx : start_idx + 25000]
+        body_start = page_html.lower().find("<body")
+        search_area = page_html[body_start:] if body_start != -1 else page_html
 
-    clean_text = re.sub(r"<[^>]+>", " ", raw_html)
+        for marker in ["post-body", "Outlook "]:
+            idx = search_area.find(marker)
+            if idx != -1:
+                raw_html = search_area[max(0, idx - 200) : idx + 15000]
+                break
+        else:
+            raw_html = search_area[:15000]
+
+    clean_text = re.sub(r"<[^>]{1,500}>", " ", raw_html)
     clean_text = html.unescape(re.sub(r"\s+", " ", clean_text)).strip()
-    print(f"Extracted title: {title}")
-    print(f"Extracted text preview ({len(clean_text)} chars): {clean_text[:400]}")
-    return title, clean_text[:12000]
+    print(f"Extracted ({len(clean_text)} chars): {clean_text[:300]}")
+    return title, clean_text[:8000]
 
 
 def extract_roadmap(title: str, post_text: str) -> RoadmapData:
     today_pst = datetime.datetime.now(PST)
-    client = genai.Client()
+    client = genai.Client(http_options={"timeout": 30000})  # 30-second timeout
 
     prompt = f"""
     Extract the Market Profile levels, macro context, and Scenarios A & B from this futures blog post.
