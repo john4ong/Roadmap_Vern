@@ -48,25 +48,45 @@ def fetch_latest_post() -> tuple[str, str]:
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
         "Accept": "application/json, text/html;q=0.9,*/*;q=0.8",
     }
+    title = "Latest Verniman Post"
+    raw_html = ""
+
+    # 1. Try Blogger JSON feed first
     try:
         resp = requests.get(FEED_URL, headers=headers, timeout=20)
         resp.raise_for_status()
         data = resp.json()
-        entry = data["feed"]["entry"][0]
-        title = entry["title"]["$t"]
-        raw_html = entry["content"]["$t"]
-    except Exception:
+        entries = data.get("feed", {}).get("entry", [])
+        if entries:
+            entry = entries[0]
+            title = entry.get("title", {}).get("$t", title)
+            raw_html = (
+                entry.get("content", {}).get("$t", "")
+                or entry.get("summary", {}).get("$t", "")
+            )
+    except Exception as err:
+        print(f"JSON feed fallback triggered: {err}")
+
+    # 2. Fallback to main page HTML if feed had no body text
+    if len(raw_html.strip()) < 100:
         resp = requests.get("https://verniman.blogspot.com/", headers=headers, timeout=20)
         resp.raise_for_status()
-        title = "Latest Verniman Post"
-        # Grab the top post block from the main page HTML
-        raw_html = resp.text[:35000]
+        page_html = resp.text
+        # Remove <head>, <script>, and <style> BEFORE slicing so header CSS doesn't eat the slice
+        page_html = re.sub(r"<head[^>]*>.*?</head>", " ", page_html, flags=re.DOTALL | re.IGNORECASE)
+        page_html = re.sub(r"<script[^>]*>.*?</script>", " ", page_html, flags=re.DOTALL | re.IGNORECASE)
+        page_html = re.sub(r"<style[^>]*>.*?</style>", " ", page_html, flags=re.DOTALL | re.IGNORECASE)
 
-    clean_text = re.sub(r"<script[^>]*>.*?</script>", " ", raw_html, flags=re.DOTALL)
-    clean_text = re.sub(r"<style[^>]*>.*?</style>", " ", clean_text, flags=re.DOTALL)
-    clean_text = re.sub(r"<[^>]+>", " ", clean_text)
+        # Anchor right at the first post body or "Outlook"
+        match = re.search(r"(post-body|Outlook\s+\d{1,2}/\d{1,2})", page_html, flags=re.IGNORECASE)
+        start_idx = match.start() if match else 0
+        raw_html = page_html[start_idx : start_idx + 25000]
+
+    clean_text = re.sub(r"<[^>]+>", " ", raw_html)
     clean_text = html.unescape(re.sub(r"\s+", " ", clean_text)).strip()
-    return title, clean_text[:15000]
+    print(f"Extracted title: {title}")
+    print(f"Extracted text preview ({len(clean_text)} chars): {clean_text[:400]}")
+    return title, clean_text[:12000]
 
 
 def extract_roadmap(title: str, post_text: str) -> RoadmapData:
