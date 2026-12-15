@@ -44,15 +44,29 @@ class RoadmapData(BaseModel):
 
 
 def fetch_latest_post() -> tuple[str, str]:
-    resp = requests.get(FEED_URL, timeout=20)
-    resp.raise_for_status()
-    data = resp.json()
-    entry = data["feed"]["entry"][0]
-    title = entry["title"]["$t"]
-    raw_html = entry["content"]["$t"]
-    clean_text = re.sub(r"<[^>]+>", " ", raw_html)
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        "Accept": "application/json, text/html;q=0.9,*/*;q=0.8",
+    }
+    try:
+        resp = requests.get(FEED_URL, headers=headers, timeout=20)
+        resp.raise_for_status()
+        data = resp.json()
+        entry = data["feed"]["entry"][0]
+        title = entry["title"]["$t"]
+        raw_html = entry["content"]["$t"]
+    except Exception:
+        resp = requests.get("https://verniman.blogspot.com/", headers=headers, timeout=20)
+        resp.raise_for_status()
+        title = "Latest Verniman Post"
+        # Grab the top post block from the main page HTML
+        raw_html = resp.text[:35000]
+
+    clean_text = re.sub(r"<script[^>]*>.*?</script>", " ", raw_html, flags=re.DOTALL)
+    clean_text = re.sub(r"<style[^>]*>.*?</style>", " ", clean_text, flags=re.DOTALL)
+    clean_text = re.sub(r"<[^>]+>", " ", clean_text)
     clean_text = html.unescape(re.sub(r"\s+", " ", clean_text)).strip()
-    return title, clean_text
+    return title, clean_text[:15000]
 
 
 def extract_roadmap(title: str, post_text: str) -> RoadmapData:
