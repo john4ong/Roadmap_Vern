@@ -95,14 +95,14 @@ def wrap_line(text: str, width: int = 72) -> str:
     return "\n".join(lines)
 
 
-def render_html(d: RoadmapData, archive_files: list[str]) -> str:
+def render_html(d: RoadmapData, archive_files: list[str], link_prefix: str = "Vern/") -> str:
     a_nodes = (d.scenario_a_nodes + ["", "", ""])[:3]
     b_nodes = (d.scenario_b_nodes + ["", "", ""])[:3]
     s_notes = (d.sidebar_notes + ["", "", ""])[:3]
     macro_block = "\n".join(f"  - {line}" for line in d.macro_bullets[:4])
 
     archive_links = " | ".join(
-        f'<a href="{fn}" style="color:#58a6ff;text-decoration:none;">{fn.replace(".html","")}</a>'
+        f'<a href="{link_prefix}{fn}" style="color:#58a6ff;text-decoration:none;">{fn.replace(".html","")}</a>'
         for fn in sorted(archive_files, reverse=True)[:10]
     )
 
@@ -276,22 +276,27 @@ def main():
     title, post_text = fetch_latest_post()
     roadmap = extract_roadmap(title, post_text)
 
+    output_dir = "Vern"
+    os.makedirs(output_dir, exist_ok=True)
+
     dated_filename = f"Vern_{roadmap.date_iso}.html"
+    dated_path = os.path.join(output_dir, dated_filename)
+
     existing_archives = [
-        f for f in os.listdir(".") if f.startswith("Vern_") and f.endswith(".html")
+        f for f in os.listdir(output_dir) if f.startswith("Vern_") and f.endswith(".html")
     ]
     if dated_filename not in existing_archives:
         existing_archives.append(dated_filename)
 
-    page_html = render_html(roadmap, existing_archives)
+    # Save dated file inside Vern/ subfolder (links relative to Vern/)
+    with open(dated_path, "w", encoding="utf-8") as f:
+        f.write(render_html(roadmap, existing_archives, link_prefix=""))
 
-    with open(dated_filename, "w", encoding="utf-8") as f:
-        f.write(page_html)
-
+    # Save latest copy at root index.html (links point into Vern/)
     with open("index.html", "w", encoding="utf-8") as f:
-        f.write(page_html)
+        f.write(render_html(roadmap, existing_archives, link_prefix="Vern/"))
 
-    print(f"Generated {dated_filename} and updated index.html")
+    print(f"Generated {dated_path} and updated index.html")
 
 
 if __name__ == "__main__":
