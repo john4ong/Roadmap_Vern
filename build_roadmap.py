@@ -56,12 +56,9 @@ def _clean_html(raw: str) -> str:
 
 
 def _extract_top_of_page(raw_html: str) -> str:
-    m = re.search(
-        r"<div[^>]+class=['\"][^'\"]*post-body[^'\"]*['\"][^>]*>(.*?)</div>",
-        raw_html,
-        re.IGNORECASE | re.DOTALL,
-    )
-    snippet = m.group(1) if m else raw_html
+    # Slice from the first post-body container onward (avoiding non-greedy </div> truncation)
+    m = re.search(r"<div[^>]+class=['\"][^'\"]*post-body[^'\"]*['\"][^>]*>", raw_html, re.IGNORECASE)
+    snippet = raw_html[m.end():m.end() + 25000] if m else raw_html[:35000]
     return _clean_html(snippet)
 
 
@@ -80,9 +77,11 @@ def fetch_latest_post() -> tuple[str, str]:
         "Accept": "application/json,application/atom+xml,text/html;q=0.9,*/*;q=0.8",
     }
     target_slug = MONTH_URL.rstrip("/").replace("http://", "https://")
+    # Morning roadmaps contain /ES Plan or A) If ... B) If ...
+    plan_re = re.compile(r"(?:/ES\s*Plan:|A\)\s*If\b)", re.IGNORECASE)
     level_re = re.compile(r"\b(?:YVAH|VAH|YPOC|POC|YVAL|YHOD|YLOD)\s*:?\s*\d{4}", re.IGNORECASE)
 
-    # 1. Primary: Direct fetch of MONTH_URL (works locally; GitHub IPs often get 429)
+    # 1. Primary: Direct fetch of MONTH_URL (top of page = newest post)
     try:
         print(f"Fetching configured MONTH_URL: {MONTH_URL}")
         resp = requests.get(MONTH_URL, headers=headers, timeout=15)
@@ -90,21 +89,21 @@ def fetch_latest_post() -> tuple[str, str]:
         if resp.status_code == 200:
             clean_text = _extract_top_of_page(resp.text)
             if level_re.search(clean_text):
-                print(f"Top preview: {clean_text[:350]}")
+                print(f"Using MONTH_URL top post (preview: {clean_text[:220]!r})")
                 return f"Vern Update ({MONTH_URL})", clean_text
     except Exception as err:
         print(f"Direct MONTH_URL fetch skipped: {err}")
 
-    # 2. Fallback: Blogger JSON Feeds (date-scoped to MONTH_URL + latest updated posts/pages)
+    # 2. Fallback: Blogger JSON Feeds (newest published first)
     feed_urls = []
     bounds = _extract_year_month_bounds(MONTH_URL)
     if bounds:
         p_min, p_max = bounds
         feed_urls.append(
-            f"https://verniman.blogspot.com/feeds/posts/default?alt=json&published-min={p_min}&published-max={p_max}&orderby=updated&max-results=50"
+            f"https://verniman.blogspot.com/feeds/posts/default?alt=json&published-min={p_min}&published-max={p_max}&orderby=published&max-results=50"
         )
     feed_urls.extend([
-        "https://verniman.blogspot.com/feeds/posts/default?alt=json&orderby=updated&max-results=50",
+        "https://verniman.blogspot.com/feeds/posts/default?alt=json&orderby=published&max-results=50",
         "https://verniman.blogspot.com/feeds/pages/default?alt=json&orderby=updated&max-results=50",
     ])
 
@@ -129,22 +128,16 @@ def fetch_latest_post() -> tuple[str, str]:
                     or entry.get("summary", {}).get("$t")
                     or ""
                 )
-                links = [
-                    lnk.get("href", "").replace("http://", "https://")
-                    for lnk in entry.get("link", [])
-                ]
                 clean_text = _clean_html(raw_html)
                 has_levels = bool(level_re.search(clean_text))
-                print(f"  Entry: title={title!r}, len={len(clean_text)}, has_levels={has_levels}, links={links[:2]}")
+                has_plan = bool(plan_re.search(clean_text))
+                print(f"  Entry: title={title!r}, len={len(clean_text)}, has_levels={has_levels}, has_plan={has_plan}")
 
-                if not has_levels:
-                    continue
-
-                if any(href.startswith(target_slug) for href in links) or "published-min=" in feed_url:
-                    print(f"Selected matching entry with levels: {title}")
+                if has_levels and has_plan:
+                    print(f"Selected morning roadmap entry: {title}")
                     return title, clean_text
 
-                if best_fallback is None:
+                if best_fallback is None and has_levels:
                     best_fallback = (title, clean_text)
         except Exception as err:
             print(f"Feed query error: {err}")
