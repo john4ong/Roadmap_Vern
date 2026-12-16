@@ -55,7 +55,6 @@ def _clean_html(raw: str) -> str:
 
 
 def _extract_top_of_page(page_html: str) -> str:
-    # Anchor at the post body or first YVAH / /ES Plan block
     m = re.search(r"<div[^>]+class=['\"][^'\"]*post-body[^'\"]*['\"][^>]*>", page_html, re.IGNORECASE)
     if m:
         top_html = page_html[m.end() : m.end() + 12000]
@@ -91,7 +90,7 @@ def fetch_latest_post() -> tuple[str, str]:
     except Exception as err:
         print(f"Direct MONTH_URL fetch skipped: {err}")
 
-    # 2. Fallback: Blogger Atom feed (in case MONTH_URL hits a temporary rate limit)
+    # 2. Fallback: Blogger Atom feed
     print("Trying Blogger Atom feed fallback...")
     feed_resp = requests.get(ATOM_UPDATED_URL, headers=headers, timeout=15)
     print(f"Atom feed status: {feed_resp.status_code}")
@@ -174,14 +173,14 @@ def wrap_line(text: str, width: int = 72) -> str:
     return "\n".join(lines)
 
 
-def render_html(d: RoadmapData, archive_files: list[str], link_prefix: str = "Vern/") -> str:
+def render_roadmap_html(d: RoadmapData, archive_files: list[str]) -> str:
     a_nodes = (d.scenario_a_nodes + ["", "", ""])[:3]
     b_nodes = (d.scenario_b_nodes + ["", "", ""])[:3]
     s_notes = (d.sidebar_notes + ["", "", ""])[:3]
     macro_block = "\n".join(f"  - {line}" for line in d.macro_bullets[:4])
 
     archive_links = " | ".join(
-        f'<a href="{link_prefix}{fn}" style="color:#58a6ff;text-decoration:none;">{fn.replace(".html","")}</a>'
+        f'<a href="{fn}" style="color:#58a6ff;text-decoration:none;">{fn.replace(".html","")}</a>'
         for fn in sorted(archive_files, reverse=True)[:10]
     )
 
@@ -194,14 +193,20 @@ def render_html(d: RoadmapData, archive_files: list[str], link_prefix: str = "Ve
 <style>
   body {{ font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; background: #0d1117; color: #e6edf3; margin: 0; padding: 24px; }}
   .box {{ max-width: 820px; margin: 0 auto; background: #161b22; border: 1px solid #30363d; border-radius: 8px; padding: 20px; }}
-  h2 {{ margin-top: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; color: #58a6ff; }}
+  .topbar {{ display: flex; justify-content: space-between; align-items: center; margin-bottom: 14px; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }}
+  .topbar a {{ color: #58a6ff; text-decoration: none; font-size: 13px; font-weight: 600; }}
+  .topbar a:hover {{ text-decoration: underline; }}
+  h2 {{ margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; color: #58a6ff; }}
   pre {{ white-space: pre-wrap; line-height: 1.5; font-size: 14px; margin: 0; }}
   .archive {{ margin-top: 16px; padding-top: 12px; border-top: 1px solid #30363d; font-size: 12px; color: #8b949e; }}
 </style>
 </head>
 <body>
   <div class="box">
-    <h2>Vern Morning Roadmap &mdash; {e(d.date_iso)}</h2>
+    <div class="topbar">
+      <h2>Vern Morning Roadmap &mdash; {e(d.date_iso)}</h2>
+      <a href="index.html">&larr; All Roadmaps</a>
+    </div>
     <pre>================================================================
   /{e(d.contract)} MORNING ROADMAP ({e(d.date_display)})
 ================================================================
@@ -344,8 +349,100 @@ def render_html(d: RoadmapData, archive_files: list[str], link_prefix: str = "Ve
   <text x="640" y="502" fill="#94a3b8" font-size="10.5">{e(s_notes[2])}</text>
 </svg>
 
-    <div class="archive">Recent Archive: {archive_links}</div>
+    <div class="archive">Recent: {archive_links} &bull; <a href="index.html" style="color:#58a6ff;text-decoration:none;">Full Archive</a></div>
   </div>
+</body>
+</html>
+"""
+
+
+def render_archive_index(archive_files: list[str], latest_roadmap: RoadmapData) -> str:
+    sorted_files = sorted(archive_files, reverse=True)
+    e = html.escape
+
+    rows = []
+    for fn in sorted_files:
+        date_label = fn.replace("Vern_", "").replace(".html", "")
+        try:
+            dt = datetime.date.fromisoformat(date_label)
+            nice_date = dt.strftime("%a, %b %d, %Y")
+        except ValueError:
+            nice_date = date_label
+
+        is_latest = fn == f"Vern_{latest_roadmap.date_iso}.html"
+        badge = '<span class="badge">LATEST</span>' if is_latest else ""
+        rows.append(
+            f'<a class="row" href="{e(fn)}">'
+            f'<span class="date">{e(nice_date)}</span>'
+            f'<span class="file">{e(fn)} {badge}</span>'
+            f'<span class="arrow">&rarr;</span>'
+            f"</a>"
+        )
+
+    rows_html = "\n      ".join(rows) if rows else '<p style="color:#8b949e;">No roadmaps archived yet.</p>'
+
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Vern Morning Roadmaps &mdash; Archive</title>
+<style>
+  body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #0d1117; color: #e6edf3; margin: 0; padding: 24px; }}
+  .wrap {{ max-width: 760px; margin: 0 auto; }}
+  .header {{ display: flex; justify-content: space-between; align-items: center; margin-bottom: 18px; flex-wrap: wrap; gap: 12px; }}
+  h1 {{ margin: 0; font-size: 22px; color: #f0f6fc; }}
+  .sub {{ color: #8b949e; font-size: 13px; margin-top: 4px; }}
+  .btn {{ background: #238636; color: #ffffff; text-decoration: none; padding: 9px 14px; border-radius: 6px; font-size: 13px; font-weight: 600; }}
+  .btn:hover {{ background: #2ea043; }}
+  .card {{ background: #161b22; border: 1px solid #30363d; border-radius: 8px; overflow: hidden; }}
+  .search-bar {{ padding: 12px 16px; border-bottom: 1px solid #30363d; background: #0d1117; }}
+  .search-bar input {{ width: 100%; box-sizing: border-box; background: #161b22; border: 1px solid #30363d; border-radius: 6px; padding: 8px 12px; color: #e6edf3; font-size: 14px; }}
+  .search-bar input:focus {{ outline: none; border-color: #58a6ff; }}
+  .row {{ display: flex; justify-content: space-between; align-items: center; padding: 13px 16px; border-bottom: 1px solid #21262d; text-decoration: none; color: #e6edf3; }}
+  .row:last-child {{ border-bottom: none; }}
+  .row:hover {{ background: #1f242c; }}
+  .date {{ font-weight: 600; font-size: 14px; color: #58a6ff; }}
+  .file {{ font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12.5px; color: #8b949e; }}
+  .badge {{ background: #1f6feb; color: #ffffff; font-size: 10px; font-weight: 700; padding: 2px 6px; border-radius: 4px; margin-left: 6px; vertical-align: middle; }}
+  .arrow {{ color: #8b949e; font-size: 14px; }}
+  .footer {{ margin-top: 14px; font-size: 12px; color: #8b949e; display: flex; justify-content: space-between; }}
+  .footer a {{ color: #58a6ff; text-decoration: none; }}
+</style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="header">
+      <div>
+        <h1>Vern Morning Roadmaps</h1>
+        <div class="sub">{len(sorted_files)} archived session(s) &bull; Updated automatically weekdays at 6:25 AM PST</div>
+      </div>
+      <a class="btn" href="Vern_{e(latest_roadmap.date_iso)}.html">Open Latest ({e(latest_roadmap.date_iso)}) &rarr;</a>
+    </div>
+
+    <div class="card">
+      <div class="search-bar">
+        <input type="text" id="filter" placeholder="Filter by date (e.g. 2026-12, Dec, Tue)..." onkeyup="filterRows()">
+      </div>
+      <div id="list">
+        {rows_html}
+      </div>
+    </div>
+
+    <div class="footer">
+      <a href="../">&larr; Back to Home</a>
+      <span>digitaltrading.com/Vern/</span>
+    </div>
+  </div>
+
+<script>
+function filterRows() {{
+  const q = document.getElementById('filter').value.toLowerCase();
+  for (const row of document.querySelectorAll('#list .row')) {{
+    row.style.display = row.textContent.toLowerCase().includes(q) ? 'flex' : 'none';
+  }}
+}}
+</script>
 </body>
 </html>
 """
@@ -367,13 +464,16 @@ def main():
     if dated_filename not in existing_archives:
         existing_archives.append(dated_filename)
 
+    # 1. Write the dated daily roadmap inside Vern/
     with open(dated_path, "w", encoding="utf-8") as f:
-        f.write(render_html(roadmap, existing_archives, link_prefix=""))
+        f.write(render_roadmap_html(roadmap, existing_archives))
 
-    with open("index.html", "w", encoding="utf-8") as f:
-        f.write(render_html(roadmap, existing_archives, link_prefix="Vern/"))
+    # 2. Write the complete archive list page inside Vern/index.html
+    archive_index_path = os.path.join(output_dir, "index.html")
+    with open(archive_index_path, "w", encoding="utf-8") as f:
+        f.write(render_archive_index(existing_archives, roadmap))
 
-    print(f"Generated {dated_path} and updated index.html")
+    print(f"Generated {dated_path} and updated {archive_index_path}")
 
 
 if __name__ == "__main__":
