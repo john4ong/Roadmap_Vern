@@ -23,6 +23,8 @@ class RoadmapData(BaseModel):
     date_short: str               # e.g. "DEC 15, 2026"
     contract: str                 # e.g. "ESH27"
     contract_note: str            # e.g. "Mar 2027 volume > ESZ26 Dec 2026"
+    pivot_full: str               # e.g. "YHOD 7130" or "HVE 7076" or "YPOC 7080"
+    pivot_value: str              # e.g. "7130" or "7076" or "7080"
     yhod: str                     # e.g. "7200"
     ylod: str                     # e.g. "7040"
     onh: str                      # e.g. "7126"
@@ -44,8 +46,8 @@ class RoadmapData(BaseModel):
     plan_intro: str               # Opening context paragraph before A) and B)
     scenario_a_text: str          # Full Scenario A sentence
     scenario_b_text: str          # Full Scenario B sentence
-    scenario_a_nodes: list[str]   # Exactly 3 short target labels, e.g. ["ONH 7126", "YVAH 7157", "YHOD 7200"]
-    scenario_b_nodes: list[str]   # Exactly 3 short target labels, e.g. ["ONL 7059", "YLOD 7040", "PBT 6964"]
+    scenario_a_nodes: list[str]   # Up to 3 short target labels from Scenario A, e.g. ["ONH 7197", "HVEs 7230-7280"]
+    scenario_b_nodes: list[str]   # Up to 3 short target labels from Scenario B, e.g. ["Roll-GAP 7084", "YVAL 7057"]
     sidebar_notes: list[str]      # 3 short lines for bottom-right card
 
 
@@ -115,6 +117,21 @@ def fetch_latest_post() -> tuple[str, str]:
     raise RuntimeError(f"Could not extract latest update from {MONTH_URL} or Atom feed.")
 
 
+def _extract_targets_from_scenario(text: str) -> list[str]:
+    """Extracts level+price pairs like 'ONH 7197', 'HVEs 7230-7280', 'GAP 7208', 'PBT 6925'."""
+    m = re.search(r"\b(?:buy|sell)\s+towards\s+([^.]+)", text, re.IGNORECASE)
+    target_clause = m.group(1) if m else text
+    pairs = re.findall(r"\b([A-Za-z][A-Za-z0-9-]{1,10})\s+(\d{4}(?:\.\d+)?(?:\s*-\s*\d{4}(?:\.\d+)?)?)", target_clause)
+    nodes = []
+    for lbl, val in pairs:
+        if lbl.lower() in {"above", "below", "with", "both", "and", "towards", "if"}:
+            continue
+        clean_node = f"{lbl} {val.replace(' ', '')}"
+        if clean_node not in nodes:
+            nodes.append(clean_node)
+    return nodes[:3]
+
+
 def parse_roadmap_locally(post_text: str) -> RoadmapData:
     """Zero-API fallback parser using Vern's exact Market Profile syntax."""
     today_pst = datetime.datetime.now(PST)
@@ -149,11 +166,39 @@ def parse_roadmap_locally(post_text: str) -> RoadmapData:
     scen_a_m = re.search(r"(A\)\s*If.*?)(?=\bB\)\s*If)", post_text, re.IGNORECASE)
     scenario_a_text = scen_a_m.group(1).strip() if scen_a_m else f"A) Acceptance above YPOC {ypoc} targets {yvah} and {yhod}."
 
-    scen_b_m = re.search(r"(B\)\s*If.*?)(?=(?:Outlook|Market Movers|ES[HMUZ]\d{2}\s*\(|$))", post_text, re.IGNORECASE)
-    scenario_b_text = scen_b_m.group(1).strip()[:360] if scen_b_m else f"B) Rejection below YPOC {ypoc} targets {yval} and {ylod}."
+    scen_b_m = re.search(r"(B\)\s*If.*?)(?=\b(?:Market Movers|Outlook\s+\d{1,2}/\d{1,2}|ES[HMUZ]\d{2}\s*\(|$))", post_text, re.IGNORECASE)
+    scenario_b_text = scen_b_m.group(1).strip() if scen_b_m else f"B) Rejection below YPOC {ypoc} targets {yval} and {ylod}."
 
-    a_nodes = [f"{lbl} {val}" for lbl, val in [("ONH", onh), ("YVAH", yvah), ("YHOD", yhod)] if val != "N/A"]
-    b_nodes = [f"{lbl} {val}" for lbl, val in [("ONL", onl), ("YVAL", yval), ("YLOD", ylod)] if val != "N/A"]
+    # Extract actual Critical Pivot from Scenario A/B trigger ("above <LABEL> <PRICE>" / "below <LABEL> <PRICE>")
+    piv_m = re.search(
+        r"\b(?:above|below)\s+([A-Za-z][A-Za-z0-9-]{1,10})\s+(\d{4}(?:\.\d+)?)",
+        scenario_a_text + " " + scenario_b_text,
+        re.IGNORECASE,
+    )
+    if piv_m:
+        pivot_value = piv_m.group(2)
+        pivot_full = f"{piv_m.group(1)} {pivot_value}"
+    else:
+        pivot_value = ypoc if ypoc != "N/A" else gap
+        pivot_full = f"YPOC {pivot_value}"
+
+    a_nodes = _extract_targets_from_scenario(scenario_a_text)
+    if not a_nodes:
+        a_nodes = [f"{lbl} {val}" for lbl, val in [("ONH", onh), ("YVAH", yvah), ("YHOD", yhod)] if val != "N/A"]
+
+    b_nodes = _extract_targets_from_scenario(scenario_b_text)
+    if not b_nodes:
+        b_nodes = [f"{lbl} {val}" for lbl, val in [("ONL", onl), ("YVAL", yval), ("YLOD", ylod)] if val != "N/A"]
+
+    combined_notes = (plan_intro + " " + scenario_b_text).lower()
+    if "100% bearish" in combined_notes or "overnight looks bearish" in combined_notes:
+        on_short = "BEARISH"
+    elif "100% bullish" in combined_notes or "overnight looks bullish" in combined_notes:
+        on_short = "BULLISH"
+    elif "balanced" in combined_notes:
+        on_short = "BALANCED"
+    else:
+        on_short = "ACTIVE"
 
     return RoadmapData(
         date_iso=today_pst.strftime("%Y-%m-%d"),
@@ -161,6 +206,8 @@ def parse_roadmap_locally(post_text: str) -> RoadmapData:
         date_short=today_pst.strftime("%b %d, %Y").upper(),
         contract=contract,
         contract_note="Active front-month E-mini S&P 500",
+        pivot_full=pivot_full,
+        pivot_value=pivot_value,
         yhod=yhod,
         ylod=ylod,
         onh=onh,
@@ -168,7 +215,7 @@ def parse_roadmap_locally(post_text: str) -> RoadmapData:
         on_range=on_range,
         gap=gap,
         overnight_inventory="SEE PLAYBOOK",
-        overnight_short="ACTIVE",
+        overnight_short=on_short,
         yesterday_summary=f"YVAH {yvah} / YVAL {yval}",
         context_value=f"VALUE AREA {yval} - {yvah}",
         yvah=yvah,
@@ -180,15 +227,15 @@ def parse_roadmap_locally(post_text: str) -> RoadmapData:
         ivr=ivr,
         macro_bullets=[
             f"Reference Value: YVAH {yvah} | YPOC {ypoc} | YVAL {yval}",
-            f"Overnight Range: ONH {onh} - ONL {onl} | GAP {gap} | IVR {ivr}",
-            "Parsed via local fallback parser (Gemini quota/timeout fallback)",
+            f"Critical Pivot : {pivot_full} | GAP {gap} | IVR {ivr}",
+            "Parsed via local fallback parser",
         ],
         plan_intro=plan_intro,
         scenario_a_text=scenario_a_text,
         scenario_b_text=scenario_b_text,
         scenario_a_nodes=(a_nodes + ["", "", ""])[:3],
         scenario_b_nodes=(b_nodes + ["", "", ""])[:3],
-        sidebar_notes=[f"GAP: {gap}", f"IVR: {ivr}", "Auto-parsed levels"],
+        sidebar_notes=[f"Pivot: {pivot_full}", f"GAP: {gap} | IVR: {ivr}", "Auto-parsed levels"],
     )
 
 
@@ -202,9 +249,12 @@ def extract_roadmap(title: str, post_text: str) -> RoadmapData:
     Extract ONLY the LATEST (top/most recent) daily morning update from this monthly trading log.
     Ignore older days listed further down in the text.
     Extract the Market Profile levels, macro context, and Scenarios A & B.
+    CRITICAL PIVOT RULE: Look closely at Scenarios A and B ("A) If market moves above <LEVEL> <PRICE>..." and "B) If market moves below <LEVEL> <PRICE>...").
+    Set pivot_full to that exact decision level and price (e.g., "YHOD 7130", "HVE 7076", or "YPOC 7080") and pivot_value to just its numeric price (e.g., "7130", "7076", or "7080"). Do NOT assume YPOC unless Scenarios A & B actually pivot on YPOC.
+    Set scenario_a_nodes to the actual upside target magnets mentioned in Scenario A (up to 3 labels, pad with "" if fewer than 3).
+    Set scenario_b_nodes to the actual downside target magnets mentioned in Scenario B (up to 3 labels, pad with "" if fewer than 3).
     If a specific numeric field is missing in the latest update, use "N/A".
     Use {date_str} ({display_str}) for date_iso / date_display if the year in the archive URL/header is obfuscated (e.g. 2009/2010), while preserving the actual current month/day of the latest update.
-    Ensure scenario_a_nodes and scenario_b_nodes each contain up to 3 concise target labels (pad with "" if fewer than 3).
 
     SOURCE: {title}
     TOP OF PAGE CONTENT:
@@ -288,6 +338,7 @@ def render_roadmap_html(d: RoadmapData, archive_files: list[str]) -> str:
   /{e(d.contract)} MORNING ROADMAP ({e(d.date_display)})
 ================================================================
   Contract Focus       : {e(d.contract)} ({e(d.contract_note)})
+  Critical Pivot       : {e(d.pivot_full)}
   Prior RTH High (YHOD): {e(d.yhod)}
   Prior RTH Low  (YLOD): {e(d.ylod)}
 ----------------------------------------------------------------
@@ -297,7 +348,7 @@ def render_roadmap_html(d: RoadmapData, archive_files: list[str]) -> str:
   Overnight Inventory  : {e(d.overnight_inventory)}
 ----------------------------------------------------------------
   Prior RTH VAH (YVAH) : {e(d.yvah)}
-  Prior RTH POC (YPOC) : {e(d.ypoc)}  (Critical Pivot)
+  Prior RTH POC (YPOC) : {e(d.ypoc)}
   Prior RTH VAL (YVAL) : {e(d.yval)}
   Prior 24H PBT        : {e(d.pbt)}  {e(d.pbt_note)}
   IVR                  : {e(d.ivr)}
@@ -354,17 +405,17 @@ def render_roadmap_html(d: RoadmapData, archive_files: list[str]) -> str:
   <line x1="24" y1="320" x2="604" y2="320" stroke="#334155" stroke-width="1.2" stroke-dasharray="4,4"/>
 
   <text x="38" y="142" fill="#4ade80" font-size="15" font-weight="800">SCENARIO A:</text>
-  <text x="38" y="162" fill="#86efac" font-size="14" font-weight="700">ACCEPTANCE ABOVE PIVOT [&gt; {e(d.ypoc)}]</text>
-  <text x="38" y="180" fill="#cbd5e1" font-size="11.5">CONFIRMATION: Bullish CVD rising, VIX declining, holding above YPOC {e(d.ypoc)}</text>
+  <text x="38" y="162" fill="#86efac" font-size="14" font-weight="700">ACCEPTANCE ABOVE PIVOT [&gt; {e(d.pivot_value)}]</text>
+  <text x="38" y="180" fill="#cbd5e1" font-size="11.5">CONFIRMATION: Bullish CVD rising, VIX declining, holding above {e(d.pivot_full)}</text>
 
   <text x="38" y="458" fill="#f87171" font-size="15" font-weight="800">SCENARIO B:</text>
-  <text x="38" y="478" fill="#fca5a5" font-size="14" font-weight="700">REJECTION BELOW PIVOT [&lt; {e(d.ypoc)}]</text>
-  <text x="38" y="496" fill="#cbd5e1" font-size="11.5">CONFIRMATION: Bearish CVD selling, VIX spiking, failure below YPOC {e(d.ypoc)}</text>
+  <text x="38" y="478" fill="#fca5a5" font-size="14" font-weight="700">REJECTION BELOW PIVOT [&lt; {e(d.pivot_value)}]</text>
+  <text x="38" y="496" fill="#cbd5e1" font-size="11.5">CONFIRMATION: Bearish CVD selling, VIX spiking, failure below {e(d.pivot_full)}</text>
 
   <text x="155" y="276" text-anchor="middle" fill="#facc15" font-size="11" font-weight="700" letter-spacing="0.5">CRITICAL DECISION ZONE</text>
   <rect x="78" y="284" width="154" height="72" rx="6" fill="#1c2127" stroke="#eab308" stroke-width="1.8"/>
   <text x="155" y="303" text-anchor="middle" fill="#fde047" font-size="11" font-weight="700">CRITICAL PIVOT:</text>
-  <text x="155" y="320" text-anchor="middle" fill="#ffffff" font-size="12.5" font-weight="800">YPOC {e(d.ypoc)}</text>
+  <text x="155" y="320" text-anchor="middle" fill="#ffffff" font-size="12.5" font-weight="800">{e(d.pivot_full)}</text>
   <text x="155" y="343" text-anchor="middle" fill="#cbd5e1" font-size="11">GAP: {e(d.gap)} | IVR: {e(d.ivr)}</text>
 
   <path d="M 232 312 C 258 312, 265 262, 305 256 C 345 250, 365 202, 405 178"
@@ -541,16 +592,14 @@ def main():
     if dated_filename not in existing_archives:
         existing_archives.append(dated_filename)
 
-    # 1. Write the dated daily roadmap inside Vern/
     with open(dated_path, "w", encoding="utf-8") as f:
         f.write(render_roadmap_html(roadmap, existing_archives))
 
-    # 2. Write the complete archive list page inside Vern/index.html
     archive_index_path = os.path.join(output_dir, "index.html")
     with open(archive_index_path, "w", encoding="utf-8") as f:
         f.write(render_archive_index(existing_archives, roadmap))
 
-    print(f"Generated {dated_path} and updated {archive_index_path}")
+    print(f"Generated {dated_path} (Pivot={roadmap.pivot_full}) and updated {archive_index_path}")
 
 
 if __name__ == "__main__":
