@@ -1,0 +1,64 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Vern Morning Roadmaps &mdash; Archive</title>
+<style>
+  body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #0d1117; color: #e6edf3; margin: 0; padding: 24px; }
+  .wrap { max-width: 760px; margin: 0 auto; }
+  .header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 18px; flex-wrap: wrap; gap: 12px; }
+  h1 { margin: 0; font-size: 22px; color: #f0f6fc; }
+  .sub { color: #8b949e; font-size: 13px; margin-top: 4px; }
+  .btn { background: #238636; color: #ffffff; text-decoration: none; padding: 9px 14px; border-radius: 6px; font-size: 13px; font-weight: 600; }
+  .btn:hover { background: #2ea043; }
+  .card { background: #161b22; border: 1px solid #30363d; border-radius: 8px; overflow: hidden; }
+  .search-bar { padding: 12px 16px; border-bottom: 1px solid #30363d; background: #0d1117; }
+  .search-bar input { width: 100%; box-sizing: border-box; background: #161b22; border: 1px solid #30363d; border-radius: 6px; padding: 8px 12px; color: #e6edf3; font-size: 14px; }
+  .search-bar input:focus { outline: none; border-color: #58a6ff; }
+  .row { display: flex; justify-content: space-between; align-items: center; padding: 13px 16px; border-bottom: 1px solid #21262d; text-decoration: none; color: #e6edf3; }
+  .row:last-child { border-bottom: none; }
+  .row:hover { background: #1f242c; }
+  .date { font-weight: 600; font-size: 14px; color: #58a6ff; }
+  .file { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12.5px; color: #8b949e; }
+  .badge { background: #1f6feb; color: #ffffff; font-size: 10px; font-weight: 700; padding: 2px 6px; border-radius: 4px; margin-left: 6px; vertical-align: middle; }
+  .arrow { color: #8b949e; font-size: 14px; }
+  .footer { margin-top: 14px; font-size: 12px; color: #8b949e; display: flex; justify-content: space-between; }
+  .footer a { color: #58a6ff; text-decoration: none; }
+</style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="header">
+      <div>
+        <h1>Vern Morning Roadmaps</h1>
+        <div class="sub">1 archived session(s) &bull; Updated automatically weekdays at 6:25 AM PST</div>
+      </div>
+      <a class="btn" href="Vern_2026-12-15.html">Open Latest (2026-12-15) &rarr;</a>
+    </div>
+
+    <div class="card">
+      <div class="search-bar">
+        <input type="text" id="filter" placeholder="Filter by date (e.g. 2026-12, Dec, Tue)..." onkeyup="filterRows()">
+      </div>
+      <div id="list">
+        <a class="row" href="Vern_2026-12-15.html"><span class="date">Tue, Dec 15, 2026</span><span class="file">Vern_2026-12-15.html <span class="badge">LATEST</span></span><span class="arrow">&rarr;</span></a>
+      </div>
+    </div>
+
+    <div class="footer">
+      <a href="../">&larr; Back to Home</a>
+      <span>digitaltrading.com/Vern/</span>
+    </div>
+  </div>
+
+<script>
+function filterRows() {
+  const q = document.getElementById('filter').value.toLowerCase();
+  for (const row of document.querySelectorAll('#list .row')) {
+    row.style.display = row.textContent.toLowerCase().includes(q) ? 'flex' : 'none';
+  }
+}
+</script>
+</body>
+</html>
