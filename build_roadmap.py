@@ -87,32 +87,46 @@ def fetch_latest_post() -> tuple[str, str]:
         print(f"MONTH_URL status: {resp.status_code}, bytes: {len(resp.text)}")
         if resp.status_code == 200:
             clean_text = _extract_top_of_page(resp.text)
-            if len(clean_text) > 100:
+            if len(clean_text) > 100 and ("YVAH" in clean_text or "/ES Plan" in clean_text):
                 print(f"Top preview: {clean_text[:350]}")
                 return f"Vern Update ({MONTH_URL})", clean_text[:6000]
     except Exception as err:
         print(f"Direct MONTH_URL fetch skipped: {err}")
 
-    # 2. Fallback: Blogger Atom feed
-    print(f"Querying Blogger Atom feed for {target_slug}...")
-    feed_resp = requests.get(ATOM_FEED_URL, headers=headers, timeout=15)
-    print(f"Atom feed status: {feed_resp.status_code}")
-    feed_resp.raise_for_status()
+    # 2. Fallback: Blogger Atom feeds (posts + pages)
+    fallback_entry = None
+    for feed_url in (
+        "https://verniman.blogspot.com/feeds/posts/default?orderby=updated&max-results=100",
+        "https://verniman.blogspot.com/feeds/pages/default?orderby=updated&max-results=100",
+    ):
+        print(f"Querying Blogger Atom feed: {feed_url}")
+        feed_resp = requests.get(feed_url, headers=headers, timeout=15)
+        print(f"Atom feed status: {feed_resp.status_code}")
+        if feed_resp.status_code != 200:
+            continue
 
-    root = ET.fromstring(feed_resp.text)
-    for entry in root.findall("atom:entry", ns):
-        links = [
-            el.attrib.get("href", "").replace("http://", "https://")
-            for el in entry.findall("atom:link", ns)
-        ]
-        if any(href.startswith(target_slug) for href in links):
+        root = ET.fromstring(feed_resp.text)
+        for entry in root.findall("atom:entry", ns):
+            links = [
+                el.attrib.get("href", "").replace("http://", "https://")
+                for el in entry.findall("atom:link", ns)
+            ]
             t_el = entry.find("atom:title", ns)
             c_el = entry.find("atom:content", ns) or entry.find("atom:summary", ns)
             title = (t_el.text or "").strip() if t_el is not None else f"Vern ({target_slug})"
             raw_html = (c_el.text or "") if c_el is not None else ""
             clean_text = _clean_html(raw_html)
-            if len(clean_text) > 100:
+
+            if any(href.startswith(target_slug) for href in links) and len(clean_text) > 100:
+                print(f"Matched {target_slug} in Atom feed!")
                 return title, clean_text[:6000]
+
+            if fallback_entry is None and len(clean_text) > 100 and ("YVAH" in clean_text or "/ES Plan" in clean_text):
+                fallback_entry = (title, clean_text[:6000])
+
+    if fallback_entry is not None:
+        print(f"Using latest Atom entry: {fallback_entry[0]}")
+        return fallback_entry
 
     raise RuntimeError(f"Could not extract latest update from {MONTH_URL} or Atom feed.")
 
