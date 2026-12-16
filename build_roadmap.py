@@ -9,8 +9,8 @@ import requests
 from google import genai
 from pydantic import BaseModel
 
-ATOM_FEED_URL = "https://verniman.blogspot.com/feeds/posts/default?max-results=5"
-MOBILE_BLOG_URL = "https://verniman.blogspot.com/?m=1"
+ATOM_FEED_URL = "https://verniman.blogspot.com/feeds/posts/default?max-results=10"
+BLOG_URL = "https://verniman.blogspot.com/"
 PST = ZoneInfo("America/Los_Angeles")
 
 
@@ -56,7 +56,7 @@ def fetch_latest_post() -> tuple[str, str]:
     }
     ns = {"atom": "http://www.w3.org/2005/Atom"}
 
-    # 1. Fetch last 5 feed entries and pick the actual daily Outlook post
+    # 1. Check Atom feed entries for actual Market Profile levels (YVAH + YPOC)
     try:
         resp = requests.get(ATOM_FEED_URL, headers=headers, timeout=10)
         resp.raise_for_status()
@@ -64,35 +64,37 @@ def fetch_latest_post() -> tuple[str, str]:
         for entry in root.findall("atom:entry", ns):
             t_el = entry.find("atom:title", ns)
             c_el = entry.find("atom:content", ns) or entry.find("atom:summary", ns)
-            title = (t_el.text or "").strip() if t_el is not None else ""
+            title = (t_el.text or "").strip() if t_el is not None else "Vern Morning Outlook"
             raw_html = (c_el.text or "") if c_el is not None else ""
 
             clean_text = re.sub(r"<[^>]{1,500}>", " ", raw_html)
             clean_text = html.unescape(re.sub(r"\s+", " ", clean_text)).strip()
 
-            # Skip static pages like "Market Movers" / "Daily Support"
-            if any(k in title.lower() for k in ("market movers", "daily support", "disclaimer")):
-                continue
-            if "outlook" in title.lower() or "value:" in clean_text.lower() or "/es" in clean_text.lower():
+            if "YVAH" in clean_text and "YPOC" in clean_text:
                 print(f"Matched feed post -> Title: {title} ({len(clean_text)} chars)")
                 print(f"Preview: {clean_text[:300]}")
                 return title, clean_text[:8000]
     except Exception as err:
-        print(f"Atom feed check failed: {err}")
+        print(f"Atom feed check skipped: {err}")
 
-    # 2. Fallback: Mobile HTML (?m=1) anchored at "Outlook"
-    resp = requests.get(MOBILE_BLOG_URL, headers=headers, timeout=10)
+    # 2. Primary HTML fallback: Fetch desktop blog page and anchor directly on YVAH / /ES Plan:
+    resp = requests.get(BLOG_URL, headers=headers, timeout=12)
     resp.raise_for_status()
     page_html = resp.text
-    m = re.search(r"Outlook\s+\d{1,2}/\d{1,2}", page_html, re.IGNORECASE)
-    if not m:
-        raise RuntimeError("Could not locate an Outlook post on Vern blog.")
 
-    raw_html = page_html[max(0, m.start() - 100) : m.start() + 12000]
-    clean_text = re.sub(r"<[^>]{1,500}>", " ", raw_html)
+    # Anchor directly at the first occurrence of YVAH (always present in Vern's daily levels header)
+    idx = page_html.find("YVAH")
+    if idx == -1:
+        idx = page_html.find("/ES Plan")
+    if idx == -1:
+        raise RuntimeError("Could not find YVAH or /ES Plan on Vern blog page.")
+
+    # Slice 1,500 chars before YVAH (captures post title, date, and macro intro) through 8,000 chars after
+    raw_slice = page_html[max(0, idx - 1500) : idx + 8000]
+    clean_text = re.sub(r"<[^>]{1,500}>", " ", raw_slice)
     clean_text = html.unescape(re.sub(r"\s+", " ", clean_text)).strip()
-    print(f"Matched HTML post ({len(clean_text)} chars): {clean_text[:300]}")
-    return "Vern Morning Outlook", clean_text[:8000]
+    print(f"Matched HTML post ({len(clean_text)} chars): {clean_text[:350]}")
+    return "Vern Morning Roadmap", clean_text[:8000]
 
 
 def extract_roadmap(title: str, post_text: str) -> RoadmapData:
