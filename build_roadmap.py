@@ -74,13 +74,13 @@ def _extract_year_month_bounds(month_url: str) -> tuple[str, str] | None:
     end = f"{year + 1:04d}-01-01T00:00:00" if month == 12 else f"{year:04d}-{month + 1:02d}-01T00:00:00"
     return start, end
 
-
 def fetch_latest_post() -> tuple[str, str]:
     headers = {
         "User-Agent": "FeedFetcher-Google; (+http://www.google.com/feedfetcher.html)",
         "Accept": "application/json,application/atom+xml,text/html;q=0.9,*/*;q=0.8",
     }
     target_slug = MONTH_URL.rstrip("/").replace("http://", "https://")
+    level_re = re.compile(r"\b(?:YVAH|VAH|YPOC|POC|YVAL|YHOD|YLOD)\s*:?\s*\d{4}", re.IGNORECASE)
 
     # 1. Primary: Direct fetch of MONTH_URL (works locally; GitHub IPs often get 429)
     try:
@@ -89,9 +89,9 @@ def fetch_latest_post() -> tuple[str, str]:
         print(f"MONTH_URL status: {resp.status_code}, bytes: {len(resp.text)}")
         if resp.status_code == 200:
             clean_text = _extract_top_of_page(resp.text)
-            if len(clean_text) > 100:
+            if level_re.search(clean_text):
                 print(f"Top preview: {clean_text[:350]}")
-                return f"Vern Update ({MONTH_URL})", clean_text[:6000]
+                return f"Vern Update ({MONTH_URL})", clean_text
     except Exception as err:
         print(f"Direct MONTH_URL fetch skipped: {err}")
 
@@ -101,14 +101,13 @@ def fetch_latest_post() -> tuple[str, str]:
     if bounds:
         p_min, p_max = bounds
         feed_urls.append(
-            f"https://verniman.blogspot.com/feeds/posts/default?alt=json&published-min={p_min}&published-max={p_max}&max-results=25"
+            f"https://verniman.blogspot.com/feeds/posts/default?alt=json&published-min={p_min}&published-max={p_max}&orderby=updated&max-results=50"
         )
     feed_urls.extend([
         "https://verniman.blogspot.com/feeds/posts/default?alt=json&orderby=updated&max-results=50",
         "https://verniman.blogspot.com/feeds/pages/default?alt=json&orderby=updated&max-results=50",
     ])
 
-    keywords = ("YVAH", "VAH", "YPOC", "YVAL", "YHOD", "YLOD", "A)", "Scenario", "/ES")
     best_fallback = None
 
     for feed_url in feed_urls:
@@ -135,26 +134,26 @@ def fetch_latest_post() -> tuple[str, str]:
                     for lnk in entry.get("link", [])
                 ]
                 clean_text = _clean_html(raw_html)
-                print(f"  Entry: title={title!r}, len={len(clean_text)}, links={links[:2]}")
+                has_levels = bool(level_re.search(clean_text))
+                print(f"  Entry: title={title!r}, len={len(clean_text)}, has_levels={has_levels}, links={links[:2]}")
 
-                if len(clean_text) < 80:
+                if not has_levels:
                     continue
 
                 if any(href.startswith(target_slug) for href in links) or "published-min=" in feed_url:
-                    print(f"Selected matching entry: {title}")
-                    return title, clean_text[:6000]
+                    print(f"Selected matching entry with levels: {title}")
+                    return title, clean_text
 
-                if best_fallback is None and any(k in clean_text for k in keywords):
-                    best_fallback = (title, clean_text[:6000])
+                if best_fallback is None:
+                    best_fallback = (title, clean_text)
         except Exception as err:
             print(f"Feed query error: {err}")
 
     if best_fallback is not None:
-        print(f"Using keyword-matched fallback entry: {best_fallback[0]}")
+        print(f"Using fallback entry with levels: {best_fallback[0]}")
         return best_fallback
 
-    raise RuntimeError(f"Could not extract latest update from {MONTH_URL} or Blogger JSON feeds.")
-
+    raise RuntimeError(f"Could not extract roadmap levels from {MONTH_URL} or Blogger JSON feeds.")
 
 def _extract_latest_session_chunk(full_text: str) -> str:
     anchors = list(
