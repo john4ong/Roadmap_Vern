@@ -10,7 +10,7 @@ from google import genai
 from google.genai import types
 from pydantic import BaseModel
 
-ATOM_FEED_URL = "https://verniman.blogspot.com/feeds/posts/default?orderby=published&max-results=3"
+ATOM_FEED_URL = "https://verniman.blogspot.com/feeds/posts/default?max-results=25"
 PST = ZoneInfo("America/Los_Angeles")
 
 
@@ -51,71 +51,74 @@ def _clean_html(raw: str) -> str:
     return html.unescape(re.sub(r"\s+", " ", txt)).strip()
 
 
-def try_fetch_atom_feed() -> tuple[str, str]:
-    """Single lightweight request to Blogger's Atom feed; returns ('', '') if rate-limited."""
+def fetch_latest_post() -> tuple[str, str]:
     headers = {
         "User-Agent": "FeedFetcher-Google; (+http://www.google.com/feedfetcher.html)",
         "Accept": "application/atom+xml,application/xml,text/xml;q=0.9,*/*;q=0.8",
     }
     ns = {"atom": "http://www.w3.org/2005/Atom"}
-    try:
-        resp = requests.get(ATOM_FEED_URL, headers=headers, timeout=10)
-        print(f"Atom feed status: {resp.status_code}")
-        if resp.status_code != 200:
-            return "", ""
-        root = ET.fromstring(resp.text)
-        for entry in root.findall("atom:entry", ns):
-            t_el = entry.find("atom:title", ns)
-            c_el = entry.find("atom:content", ns) or entry.find("atom:summary", ns)
-            title = (t_el.text or "").strip() if t_el is not None else "Vern Morning Roadmap"
-            clean_text = _clean_html((c_el.text or "") if c_el is not None else "")
-            if "YVAH" in clean_text or "/ES Plan" in clean_text:
-                print(f"Matched Atom post -> Title: {title} ({len(clean_text)} chars)")
-                return title, clean_text[:8000]
-    except Exception as err:
-        print(f"Atom feed skipped: {err}")
-    return "", ""
+
+    resp = requests.get(ATOM_FEED_URL, headers=headers, timeout=15)
+    print(f"Atom feed status: {resp.status_code}, bytes: {len(resp.text)}")
+    resp.raise_for_status()
+
+    root = ET.fromstring(resp.text)
+    entries = root.findall("atom:entry", ns)
+    print(f"Total entries in feed: {len(entries)}")
+
+    candidates = []
+    for entry in entries:
+        t_el = entry.find("atom:title", ns)
+        p_el = entry.find("atom:published", ns)
+        c_el = entry.find("atom:content", ns) or entry.find("atom:summary", ns)
+
+        title = (t_el.text or "").strip() if t_el is not None else "Untitled"
+        published = (p_el.text or "").strip() if p_el is not None else ""
+        clean_text = _clean_html((c_el.text or "") if c_el is not None else "")
+
+        print(f"Entry -> published={published[:10]} | title={title!r} | chars={len(clean_text)}")
+
+        # Skip static sidebar/disclaimer pages
+        if any(skip in title.lower() for skip in ("market movers", "daily support", "disclaimer")):
+            continue
+        if len(clean_text) < 120:
+            continue
+
+        candidates.append((published, title, clean_text))
+
+    if not candidates:
+        raise RuntimeError("No daily post entries found in Blogger Atom feed.")
+
+    # Sort newest-first by published timestamp
+    candidates.sort(key=lambda x: x[0], reverse=True)
+    published, title, post_text = candidates[0]
+    print(f"Selected newest post: {title!r} ({published}) -> {post_text[:300]}")
+    return title, post_text[:8000]
 
 
 def extract_roadmap(title: str, post_text: str) -> RoadmapData:
     today_pst = datetime.datetime.now(PST)
     date_str = today_pst.strftime("%Y-%m-%d")
     display_str = today_pst.strftime("%a %b %d, %Y")
-    client = genai.Client(http_options={"timeout": 45000})
+    client = genai.Client(http_options={"timeout": 30000})
 
-    use_search = not bool(post_text.strip())
+    prompt = f"""
+    Extract the Market Profile levels, macro context, and Scenarios A & B from this futures blog post.
+    If a specific numeric field is missing in the post, use "N/A".
+    Default date if not explicit in post: {date_str} ({display_str}).
+    Ensure scenario_a_nodes and scenario_b_nodes each contain up to 3 concise target labels (pad with "" if fewer than 3).
 
-    if use_search:
-        print("Using Gemini Google Search grounding to retrieve latest Verniman post...")
-        prompt = f"""
-        Search site:verniman.blogspot.com for the latest E-mini S&P 500 (/ES) Market Profile blog post published on or right before {display_str} ({date_str}).
-        Extract the exact Market Profile levels (YVAH, YPOC, YVAL, GAP, IVR, YHOD, YLOD, ONH, ONL, PBT), macro context, and Scenarios A & B from that latest post.
-        If a specific numeric field is not stated in the post, use "N/A".
-        Default date if not explicit in post: {date_str} ({display_str}).
-        Ensure scenario_a_nodes and scenario_b_nodes each contain up to 3 concise target labels (pad with "" if fewer than 3).
-        """
-        config = types.GenerateContentConfig(
-            tools=[{"google_search": {}}],
-            response_mime_type="application/json",
-            response_schema=RoadmapData,
-        )
-    else:
-        prompt = f"""
-        Extract the Market Profile levels, macro context, and Scenarios A & B from this futures blog post.
-        If a specific numeric field is missing in the post, use "N/A".
-        Default date if not explicit in post: {date_str} ({display_str}).
-        Ensure scenario_a_nodes and scenario_b_nodes each contain up to 3 concise target labels (pad with "" if fewer than 3).
+    POST TITLE: {title}
+    POST CONTENT:
+    {post_text}
+    """
 
-        POST TITLE: {title}
-        POST CONTENT:
-        {post_text}
-        """
-        config = types.GenerateContentConfig(
-            response_mime_type="application/json",
-            response_schema=RoadmapData,
-        )
+    config = types.GenerateContentConfig(
+        response_mime_type="application/json",
+        response_schema=RoadmapData,
+    )
 
-    models_to_try = ["gemini-3.5-flash-lite", "gemini-2.5-flash-lite", "gemini-3-flash-preview"]
+    models_to_try = ["gemini-3.5-flash-lite", "gemini-3.5-flash"]
     last_err = None
 
     for model_name in models_to_try:
@@ -126,7 +129,7 @@ def extract_roadmap(title: str, post_text: str) -> RoadmapData:
                     contents=prompt,
                     config=config,
                 )
-                print(f"Parsed successfully using {model_name} (search={use_search})")
+                print(f"Parsed successfully using {model_name}")
                 return RoadmapData.model_validate_json(response.text)
             except Exception as err:
                 last_err = err
@@ -328,7 +331,7 @@ def render_html(d: RoadmapData, archive_files: list[str], link_prefix: str = "Ve
 
 
 def main():
-    title, post_text = try_fetch_atom_feed()
+    title, post_text = fetch_latest_post()
     roadmap = extract_roadmap(title, post_text)
 
     output_dir = "Vern"
