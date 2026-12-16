@@ -7,11 +7,10 @@ import xml.etree.ElementTree as ET
 from zoneinfo import ZoneInfo
 import requests
 from google import genai
+from google.genai import types
 from pydantic import BaseModel
 
-ATOM_FEED_URL = "https://verniman.blogspot.com/feeds/posts/default?orderby=published&max-results=5"
-SITEMAP_URL = "https://verniman.blogspot.com/sitemap.xml"
-MOBILE_BLOG_URL = "https://verniman.blogspot.com/?m=1"
+ATOM_FEED_URL = "https://verniman.blogspot.com/feeds/posts/default?orderby=published&max-results=3"
 PST = ZoneInfo("America/Los_Angeles")
 
 
@@ -52,20 +51,18 @@ def _clean_html(raw: str) -> str:
     return html.unescape(re.sub(r"\s+", " ", txt)).strip()
 
 
-def fetch_latest_post() -> tuple[str, str]:
+def try_fetch_atom_feed() -> tuple[str, str]:
+    """Single lightweight request to Blogger's Atom feed; returns ('', '') if rate-limited."""
     headers = {
-        "User-Agent": (
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) "
-            "Chrome/131.0.0.0 Safari/537.36"
-        ),
+        "User-Agent": "FeedFetcher-Google; (+http://www.google.com/feedfetcher.html)",
+        "Accept": "application/atom+xml,application/xml,text/xml;q=0.9,*/*;q=0.8",
     }
     ns = {"atom": "http://www.w3.org/2005/Atom"}
-
-    # 1. Try Atom feed ordered by publish date
     try:
         resp = requests.get(ATOM_FEED_URL, headers=headers, timeout=10)
-        resp.raise_for_status()
+        print(f"Atom feed status: {resp.status_code}")
+        if resp.status_code != 200:
+            return "", ""
         root = ET.fromstring(resp.text)
         for entry in root.findall("atom:entry", ns):
             t_el = entry.find("atom:title", ns)
@@ -74,63 +71,49 @@ def fetch_latest_post() -> tuple[str, str]:
             clean_text = _clean_html((c_el.text or "") if c_el is not None else "")
             if "YVAH" in clean_text or "/ES Plan" in clean_text:
                 print(f"Matched Atom post -> Title: {title} ({len(clean_text)} chars)")
-                print(f"Preview: {clean_text[:300]}")
                 return title, clean_text[:8000]
     except Exception as err:
         print(f"Atom feed skipped: {err}")
-
-    # 2. Fetch latest individual post URL from sitemap.xml (individual post pages are static HTML)
-    try:
-        sm_resp = requests.get(SITEMAP_URL, headers=headers, timeout=10)
-        sm_resp.raise_for_status()
-        post_urls = re.findall(r"<loc>(https?://verniman\.blogspot\.com/\d{4}/\d{2}/[^<]+\.html)</loc>", sm_resp.text)
-        print(f"Sitemap found {len(post_urls)} post URLs; latest: {post_urls[:2]}")
-        for post_url in post_urls[:3]:
-            p_resp = requests.get(post_url, headers=headers, timeout=10)
-            p_resp.raise_for_status()
-            page_html = p_resp.text
-            idx = page_html.find("YVAH")
-            if idx == -1:
-                idx = page_html.find("/ES Plan")
-            if idx != -1:
-                title_m = re.search(r"<title>(.*?)</title>", page_html, re.IGNORECASE | re.DOTALL)
-                title = _clean_html(title_m.group(1)) if title_m else post_url
-                clean_text = _clean_html(page_html[max(0, idx - 1500) : idx + 8000])
-                print(f"Matched Sitemap post -> {post_url} ({len(clean_text)} chars)")
-                print(f"Preview: {clean_text[:300]}")
-                return title, clean_text[:8000]
-    except Exception as err:
-        print(f"Sitemap fetch skipped: {err}")
-
-    # 3. Fallback: Mobile blog HTML (?m=1)
-    m_resp = requests.get(MOBILE_BLOG_URL, headers=headers, timeout=10)
-    m_resp.raise_for_status()
-    m_html = m_resp.text
-    idx = m_html.find("YVAH")
-    if idx == -1:
-        idx = m_html.find("/ES Plan")
-    if idx != -1:
-        clean_text = _clean_html(m_html[max(0, idx - 1500) : idx + 8000])
-        print(f"Matched Mobile HTML ({len(clean_text)} chars): {clean_text[:300]}")
-        return "Vern Morning Roadmap", clean_text[:8000]
-
-    raise RuntimeError("Could not find YVAH or /ES Plan in Atom feed, Sitemap, or Mobile HTML.")
+    return "", ""
 
 
 def extract_roadmap(title: str, post_text: str) -> RoadmapData:
     today_pst = datetime.datetime.now(PST)
-    client = genai.Client(http_options={"timeout": 30000})
+    date_str = today_pst.strftime("%Y-%m-%d")
+    display_str = today_pst.strftime("%a %b %d, %Y")
+    client = genai.Client(http_options={"timeout": 45000})
 
-    prompt = f"""
-    Extract the Market Profile levels, macro context, and Scenarios A & B from this futures blog post.
-    If a specific numeric field is missing in the post, use "N/A".
-    Default date if not explicit in post: {today_pst.strftime('%Y-%m-%d')} ({today_pst.strftime('%a %b %d, %Y')}).
-    Ensure scenario_a_nodes and scenario_b_nodes each contain up to 3 concise target labels (pad with "" if fewer than 3).
+    use_search = not bool(post_text.strip())
 
-    POST TITLE: {title}
-    POST CONTENT:
-    {post_text}
-    """
+    if use_search:
+        print("Using Gemini Google Search grounding to retrieve latest Verniman post...")
+        prompt = f"""
+        Search site:verniman.blogspot.com for the latest E-mini S&P 500 (/ES) Market Profile blog post published on or right before {display_str} ({date_str}).
+        Extract the exact Market Profile levels (YVAH, YPOC, YVAL, GAP, IVR, YHOD, YLOD, ONH, ONL, PBT), macro context, and Scenarios A & B from that latest post.
+        If a specific numeric field is not stated in the post, use "N/A".
+        Default date if not explicit in post: {date_str} ({display_str}).
+        Ensure scenario_a_nodes and scenario_b_nodes each contain up to 3 concise target labels (pad with "" if fewer than 3).
+        """
+        config = types.GenerateContentConfig(
+            tools=[{"google_search": {}}],
+            response_mime_type="application/json",
+            response_schema=RoadmapData,
+        )
+    else:
+        prompt = f"""
+        Extract the Market Profile levels, macro context, and Scenarios A & B from this futures blog post.
+        If a specific numeric field is missing in the post, use "N/A".
+        Default date if not explicit in post: {date_str} ({display_str}).
+        Ensure scenario_a_nodes and scenario_b_nodes each contain up to 3 concise target labels (pad with "" if fewer than 3).
+
+        POST TITLE: {title}
+        POST CONTENT:
+        {post_text}
+        """
+        config = types.GenerateContentConfig(
+            response_mime_type="application/json",
+            response_schema=RoadmapData,
+        )
 
     models_to_try = ["gemini-3.5-flash-lite", "gemini-2.5-flash-lite", "gemini-3-flash-preview"]
     last_err = None
@@ -141,12 +124,9 @@ def extract_roadmap(title: str, post_text: str) -> RoadmapData:
                 response = client.models.generate_content(
                     model=model_name,
                     contents=prompt,
-                    config={
-                        "response_mime_type": "application/json",
-                        "response_schema": RoadmapData,
-                    },
+                    config=config,
                 )
-                print(f"Parsed successfully using {model_name}")
+                print(f"Parsed successfully using {model_name} (search={use_search})")
                 return RoadmapData.model_validate_json(response.text)
             except Exception as err:
                 last_err = err
@@ -348,7 +328,7 @@ def render_html(d: RoadmapData, archive_files: list[str], link_prefix: str = "Ve
 
 
 def main():
-    title, post_text = fetch_latest_post()
+    title, post_text = try_fetch_atom_feed()
     roadmap = extract_roadmap(title, post_text)
 
     output_dir = "Vern"
