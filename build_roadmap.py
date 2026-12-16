@@ -9,8 +9,9 @@ import requests
 from google import genai
 from pydantic import BaseModel
 
-ATOM_FEED_URL = "https://verniman.blogspot.com/feeds/posts/default?max-results=10"
-BLOG_URL = "https://verniman.blogspot.com/"
+ATOM_FEED_URL = "https://verniman.blogspot.com/feeds/posts/default?orderby=published&max-results=5"
+SITEMAP_URL = "https://verniman.blogspot.com/sitemap.xml"
+MOBILE_BLOG_URL = "https://verniman.blogspot.com/?m=1"
 PST = ZoneInfo("America/Los_Angeles")
 
 
@@ -46,6 +47,11 @@ class RoadmapData(BaseModel):
     sidebar_notes: list[str]      # 3 short lines for bottom-right card
 
 
+def _clean_html(raw: str) -> str:
+    txt = re.sub(r"<[^>]{1,500}>", " ", raw)
+    return html.unescape(re.sub(r"\s+", " ", txt)).strip()
+
+
 def fetch_latest_post() -> tuple[str, str]:
     headers = {
         "User-Agent": (
@@ -56,7 +62,7 @@ def fetch_latest_post() -> tuple[str, str]:
     }
     ns = {"atom": "http://www.w3.org/2005/Atom"}
 
-    # 1. Check Atom feed entries for actual Market Profile levels (YVAH + YPOC)
+    # 1. Try Atom feed ordered by publish date
     try:
         resp = requests.get(ATOM_FEED_URL, headers=headers, timeout=10)
         resp.raise_for_status()
@@ -64,37 +70,51 @@ def fetch_latest_post() -> tuple[str, str]:
         for entry in root.findall("atom:entry", ns):
             t_el = entry.find("atom:title", ns)
             c_el = entry.find("atom:content", ns) or entry.find("atom:summary", ns)
-            title = (t_el.text or "").strip() if t_el is not None else "Vern Morning Outlook"
-            raw_html = (c_el.text or "") if c_el is not None else ""
-
-            clean_text = re.sub(r"<[^>]{1,500}>", " ", raw_html)
-            clean_text = html.unescape(re.sub(r"\s+", " ", clean_text)).strip()
-
-            if "YVAH" in clean_text and "YPOC" in clean_text:
-                print(f"Matched feed post -> Title: {title} ({len(clean_text)} chars)")
+            title = (t_el.text or "").strip() if t_el is not None else "Vern Morning Roadmap"
+            clean_text = _clean_html((c_el.text or "") if c_el is not None else "")
+            if "YVAH" in clean_text or "/ES Plan" in clean_text:
+                print(f"Matched Atom post -> Title: {title} ({len(clean_text)} chars)")
                 print(f"Preview: {clean_text[:300]}")
                 return title, clean_text[:8000]
     except Exception as err:
-        print(f"Atom feed check skipped: {err}")
+        print(f"Atom feed skipped: {err}")
 
-    # 2. Primary HTML fallback: Fetch desktop blog page and anchor directly on YVAH / /ES Plan:
-    resp = requests.get(BLOG_URL, headers=headers, timeout=12)
-    resp.raise_for_status()
-    page_html = resp.text
+    # 2. Fetch latest individual post URL from sitemap.xml (individual post pages are static HTML)
+    try:
+        sm_resp = requests.get(SITEMAP_URL, headers=headers, timeout=10)
+        sm_resp.raise_for_status()
+        post_urls = re.findall(r"<loc>(https?://verniman\.blogspot\.com/\d{4}/\d{2}/[^<]+\.html)</loc>", sm_resp.text)
+        print(f"Sitemap found {len(post_urls)} post URLs; latest: {post_urls[:2]}")
+        for post_url in post_urls[:3]:
+            p_resp = requests.get(post_url, headers=headers, timeout=10)
+            p_resp.raise_for_status()
+            page_html = p_resp.text
+            idx = page_html.find("YVAH")
+            if idx == -1:
+                idx = page_html.find("/ES Plan")
+            if idx != -1:
+                title_m = re.search(r"<title>(.*?)</title>", page_html, re.IGNORECASE | re.DOTALL)
+                title = _clean_html(title_m.group(1)) if title_m else post_url
+                clean_text = _clean_html(page_html[max(0, idx - 1500) : idx + 8000])
+                print(f"Matched Sitemap post -> {post_url} ({len(clean_text)} chars)")
+                print(f"Preview: {clean_text[:300]}")
+                return title, clean_text[:8000]
+    except Exception as err:
+        print(f"Sitemap fetch skipped: {err}")
 
-    # Anchor directly at the first occurrence of YVAH (always present in Vern's daily levels header)
-    idx = page_html.find("YVAH")
+    # 3. Fallback: Mobile blog HTML (?m=1)
+    m_resp = requests.get(MOBILE_BLOG_URL, headers=headers, timeout=10)
+    m_resp.raise_for_status()
+    m_html = m_resp.text
+    idx = m_html.find("YVAH")
     if idx == -1:
-        idx = page_html.find("/ES Plan")
-    if idx == -1:
-        raise RuntimeError("Could not find YVAH or /ES Plan on Vern blog page.")
+        idx = m_html.find("/ES Plan")
+    if idx != -1:
+        clean_text = _clean_html(m_html[max(0, idx - 1500) : idx + 8000])
+        print(f"Matched Mobile HTML ({len(clean_text)} chars): {clean_text[:300]}")
+        return "Vern Morning Roadmap", clean_text[:8000]
 
-    # Slice 1,500 chars before YVAH (captures post title, date, and macro intro) through 8,000 chars after
-    raw_slice = page_html[max(0, idx - 1500) : idx + 8000]
-    clean_text = re.sub(r"<[^>]{1,500}>", " ", raw_slice)
-    clean_text = html.unescape(re.sub(r"\s+", " ", clean_text)).strip()
-    print(f"Matched HTML post ({len(clean_text)} chars): {clean_text[:350]}")
-    return "Vern Morning Roadmap", clean_text[:8000]
+    raise RuntimeError("Could not find YVAH or /ES Plan in Atom feed, Sitemap, or Mobile HTML.")
 
 
 def extract_roadmap(title: str, post_text: str) -> RoadmapData:
