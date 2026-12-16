@@ -71,24 +71,24 @@ def _extract_year_month_bounds(month_url: str) -> tuple[str, str] | None:
     end = f"{year + 1:04d}-01-01T00:00:00" if month == 12 else f"{year:04d}-{month + 1:02d}-01T00:00:00"
     return start, end
 
+
 def fetch_latest_post() -> tuple[str, str]:
     headers = {
         "User-Agent": "FeedFetcher-Google; (+http://www.google.com/feedfetcher.html)",
         "Accept": "application/json,application/atom+xml,text/html;q=0.9,*/*;q=0.8",
     }
     target_slug = MONTH_URL.rstrip("/").replace("http://", "https://")
-    # Morning roadmaps contain /ES Plan or A) If ... B) If ...
-    plan_re = re.compile(r"(?:/ES\s*Plan:|A\)\s*If\b)", re.IGNORECASE)
-    level_re = re.compile(r"\b(?:YVAH|VAH|YPOC|POC|YVAL|YHOD|YLOD)\s*:?\s*\d{4}", re.IGNORECASE)
+    # Strict Market Profile roadmap check (prevents matching macro-only Outlook posts)
+    roadmap_re = re.compile(r"\b(?:YVAH|YPOC|YVAL|YHOD|YLOD|/ES\s*Plan)\b", re.IGNORECASE)
 
-    # 1. Primary: Direct fetch of MONTH_URL (top of page = newest post)
+    # 1. Primary: Direct fetch of MONTH_URL
     try:
         print(f"Fetching configured MONTH_URL: {MONTH_URL}")
         resp = requests.get(MONTH_URL, headers=headers, timeout=15)
         print(f"MONTH_URL status: {resp.status_code}, bytes: {len(resp.text)}")
         if resp.status_code == 200:
             clean_text = _extract_top_of_page(resp.text)
-            if level_re.search(clean_text):
+            if roadmap_re.search(clean_text):
                 print(f"Using MONTH_URL top post (preview: {clean_text[:220]!r})")
                 return f"Vern Update ({MONTH_URL})", clean_text
     except Exception as err:
@@ -106,8 +106,6 @@ def fetch_latest_post() -> tuple[str, str]:
         "https://verniman.blogspot.com/feeds/posts/default?alt=json&orderby=published&max-results=50",
         "https://verniman.blogspot.com/feeds/pages/default?alt=json&orderby=updated&max-results=50",
     ])
-
-    best_fallback = None
 
     for feed_url in feed_urls:
         try:
@@ -129,24 +127,17 @@ def fetch_latest_post() -> tuple[str, str]:
                     or ""
                 )
                 clean_text = _clean_html(raw_html)
-                has_levels = bool(level_re.search(clean_text))
-                has_plan = bool(plan_re.search(clean_text))
-                print(f"  Entry: title={title!r}, len={len(clean_text)}, has_levels={has_levels}, has_plan={has_plan}")
+                has_roadmap = bool(roadmap_re.search(clean_text))
+                print(f"  Entry: title={title!r}, len={len(clean_text)}, has_roadmap={has_roadmap}")
 
-                if has_levels and has_plan:
-                    print(f"Selected morning roadmap entry: {title}")
+                if has_roadmap:
+                    print(f"Selected roadmap entry: {title}")
                     return title, clean_text
-
-                if best_fallback is None and has_levels:
-                    best_fallback = (title, clean_text)
         except Exception as err:
             print(f"Feed query error: {err}")
 
-    if best_fallback is not None:
-        print(f"Using fallback entry with levels: {best_fallback[0]}")
-        return best_fallback
+    raise RuntimeError(f"No Market Profile roadmap found yet in {MONTH_URL} or Blogger feeds.")
 
-    raise RuntimeError(f"Could not extract roadmap levels from {MONTH_URL} or Blogger JSON feeds.")
 
 def _extract_latest_session_chunk(full_text: str) -> str:
     anchors = list(
@@ -632,6 +623,11 @@ def main():
 
     title, post_text = fetch_latest_post()
     data = parse_post_to_roadmap(title, post_text)
+
+    # Guard: Never write an empty N/A roadmap if Vern only posted a macro Outlook without levels
+    if data.yvah == "N/A" and data.ypoc == "N/A" and data.yval == "N/A" and data.yhod == "N/A":
+        print(f"Skipping {data.date_iso}: top post ('{title}') has no Market Profile levels yet.")
+        return
 
     all_files = {
         f for f in os.listdir(output_dir) if f.startswith("Vern_") and f.endswith(".html")
