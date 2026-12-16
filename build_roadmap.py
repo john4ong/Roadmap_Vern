@@ -10,7 +10,10 @@ from google import genai
 from google.genai import types
 from pydantic import BaseModel
 
-ATOM_FEED_URL = "https://verniman.blogspot.com/feeds/posts/default?max-results=25"
+# Update this URL manually whenever Vern starts a new monthly page
+MONTH_URL = "https://verniman.blogspot.com/2009/12/"
+
+ATOM_UPDATED_URL = "https://verniman.blogspot.com/feeds/posts/default?orderby=updated&max-results=10"
 PST = ZoneInfo("America/Los_Angeles")
 
 
@@ -51,49 +54,65 @@ def _clean_html(raw: str) -> str:
     return html.unescape(re.sub(r"\s+", " ", txt)).strip()
 
 
+def _extract_top_of_page(page_html: str) -> str:
+    # Anchor at the post body or first YVAH / /ES Plan block
+    m = re.search(r"<div[^>]+class=['\"][^'\"]*post-body[^'\"]*['\"][^>]*>", page_html, re.IGNORECASE)
+    if m:
+        top_html = page_html[m.end() : m.end() + 12000]
+    else:
+        idx = page_html.find("YVAH")
+        if idx == -1:
+            idx = page_html.find("/ES Plan")
+        if idx != -1:
+            top_html = page_html[max(0, idx - 1200) : idx + 8000]
+        else:
+            body_idx = page_html.lower().find("<body")
+            top_html = page_html[body_idx : body_idx + 15000] if body_idx != -1 else page_html[:15000]
+    return _clean_html(top_html)
+
+
 def fetch_latest_post() -> tuple[str, str]:
     headers = {
         "User-Agent": "FeedFetcher-Google; (+http://www.google.com/feedfetcher.html)",
-        "Accept": "application/atom+xml,application/xml,text/xml;q=0.9,*/*;q=0.8",
+        "Accept": "text/html,application/xhtml+xml,application/atom+xml;q=0.9,*/*;q=0.8",
     }
     ns = {"atom": "http://www.w3.org/2005/Atom"}
 
-    resp = requests.get(ATOM_FEED_URL, headers=headers, timeout=15)
-    print(f"Atom feed status: {resp.status_code}, bytes: {len(resp.text)}")
-    resp.raise_for_status()
+    # 1. Primary: Fetch the configured MONTH_URL directly
+    try:
+        print(f"Fetching configured MONTH_URL: {MONTH_URL}")
+        resp = requests.get(MONTH_URL, headers=headers, timeout=15)
+        print(f"MONTH_URL status: {resp.status_code}, bytes: {len(resp.text)}")
+        if resp.status_code == 200:
+            clean_text = _extract_top_of_page(resp.text)
+            if len(clean_text) > 120:
+                print(f"Extracted top update ({len(clean_text)} chars): {clean_text[:350]}")
+                return f"Vern Update ({MONTH_URL})", clean_text[:6000]
+    except Exception as err:
+        print(f"Direct MONTH_URL fetch skipped: {err}")
 
-    root = ET.fromstring(resp.text)
-    entries = root.findall("atom:entry", ns)
-    print(f"Total entries in feed: {len(entries)}")
+    # 2. Fallback: Blogger Atom feed (in case MONTH_URL hits a temporary rate limit)
+    print("Trying Blogger Atom feed fallback...")
+    feed_resp = requests.get(ATOM_UPDATED_URL, headers=headers, timeout=15)
+    print(f"Atom feed status: {feed_resp.status_code}")
+    feed_resp.raise_for_status()
 
-    candidates = []
-    for entry in entries:
+    root = ET.fromstring(feed_resp.text)
+    for entry in root.findall("atom:entry", ns):
         t_el = entry.find("atom:title", ns)
-        p_el = entry.find("atom:published", ns)
         c_el = entry.find("atom:content", ns) or entry.find("atom:summary", ns)
+        title = (t_el.text or "").strip() if t_el is not None else "Vern Update"
+        raw_html = (c_el.text or "") if c_el is not None else ""
 
-        title = (t_el.text or "").strip() if t_el is not None else "Untitled"
-        published = (p_el.text or "").strip() if p_el is not None else ""
-        clean_text = _clean_html((c_el.text or "") if c_el is not None else "")
-
-        print(f"Entry -> published={published[:10]} | title={title!r} | chars={len(clean_text)}")
-
-        # Skip static sidebar/disclaimer pages
         if any(skip in title.lower() for skip in ("market movers", "daily support", "disclaimer")):
             continue
-        if len(clean_text) < 120:
-            continue
 
-        candidates.append((published, title, clean_text))
+        clean_text = _clean_html(raw_html[:15000])
+        if len(clean_text) > 120:
+            print(f"Extracted from Atom feed ({len(clean_text)} chars): {clean_text[:350]}")
+            return title, clean_text[:6000]
 
-    if not candidates:
-        raise RuntimeError("No daily post entries found in Blogger Atom feed.")
-
-    # Sort newest-first by published timestamp
-    candidates.sort(key=lambda x: x[0], reverse=True)
-    published, title, post_text = candidates[0]
-    print(f"Selected newest post: {title!r} ({published}) -> {post_text[:300]}")
-    return title, post_text[:8000]
+    raise RuntimeError(f"Could not extract latest update from {MONTH_URL} or Atom feed.")
 
 
 def extract_roadmap(title: str, post_text: str) -> RoadmapData:
@@ -103,13 +122,15 @@ def extract_roadmap(title: str, post_text: str) -> RoadmapData:
     client = genai.Client(http_options={"timeout": 30000})
 
     prompt = f"""
-    Extract the Market Profile levels, macro context, and Scenarios A & B from this futures blog post.
-    If a specific numeric field is missing in the post, use "N/A".
-    Default date if not explicit in post: {date_str} ({display_str}).
+    Extract ONLY the LATEST (top/most recent) daily morning update from this monthly trading log.
+    Ignore older days listed further down in the text.
+    Extract the Market Profile levels, macro context, and Scenarios A & B.
+    If a specific numeric field is missing in the latest update, use "N/A".
+    Use {date_str} ({display_str}) for date_iso / date_display if the year in the archive URL/header is obfuscated (e.g. 2009/2010), while preserving the actual current month/day of the latest update.
     Ensure scenario_a_nodes and scenario_b_nodes each contain up to 3 concise target labels (pad with "" if fewer than 3).
 
-    POST TITLE: {title}
-    POST CONTENT:
+    SOURCE: {title}
+    TOP OF PAGE CONTENT:
     {post_text}
     """
 
