@@ -2,13 +2,15 @@ import datetime
 import html
 import os
 import re
+import time
+import xml.etree.ElementTree as ET
 from zoneinfo import ZoneInfo
 import requests
 from google import genai
 from pydantic import BaseModel
 
-FEED_URL = "https://verniman.blogspot.com/feeds/posts/default?alt=json&max-results=1"
-BLOG_URL = "https://verniman.blogspot.com/"
+ATOM_FEED_URL = "https://verniman.blogspot.com/feeds/posts/default?max-results=5"
+MOBILE_BLOG_URL = "https://verniman.blogspot.com/?m=1"
 PST = ZoneInfo("America/Los_Angeles")
 
 
@@ -44,12 +46,6 @@ class RoadmapData(BaseModel):
     sidebar_notes: list[str]      # 3 short lines for bottom-right card
 
 
-import xml.etree.ElementTree as ET
-
-ATOM_FEED_URL = "https://verniman.blogspot.com/feeds/posts/default?max-results=1"
-MOBILE_BLOG_URL = "https://verniman.blogspot.com/?m=1"
-
-
 def fetch_latest_post() -> tuple[str, str]:
     headers = {
         "User-Agent": (
@@ -58,55 +54,50 @@ def fetch_latest_post() -> tuple[str, str]:
             "Chrome/131.0.0.0 Safari/537.36"
         ),
     }
-    title = "Latest Vern Post"
-    raw_html = ""
+    ns = {"atom": "http://www.w3.org/2005/Atom"}
 
-    # 1. Primary: Blogger Atom XML feed (cleanest structured post content)
+    # 1. Fetch last 5 feed entries and pick the actual daily Outlook post
     try:
         resp = requests.get(ATOM_FEED_URL, headers=headers, timeout=10)
         resp.raise_for_status()
         root = ET.fromstring(resp.text)
-        ns = {"atom": "http://www.w3.org/2005/Atom"}
-        entry = root.find("atom:entry", ns)
-        if entry is not None:
+        for entry in root.findall("atom:entry", ns):
             t_el = entry.find("atom:title", ns)
             c_el = entry.find("atom:content", ns) or entry.find("atom:summary", ns)
-            if t_el is not None and t_el.text:
-                title = t_el.text.strip()
-            if c_el is not None and c_el.text:
-                raw_html = c_el.text
+            title = (t_el.text or "").strip() if t_el is not None else ""
+            raw_html = (c_el.text or "") if c_el is not None else ""
+
+            clean_text = re.sub(r"<[^>]{1,500}>", " ", raw_html)
+            clean_text = html.unescape(re.sub(r"\s+", " ", clean_text)).strip()
+
+            # Skip static pages like "Market Movers" / "Daily Support"
+            if any(k in title.lower() for k in ("market movers", "daily support", "disclaimer")):
+                continue
+            if "outlook" in title.lower() or "value:" in clean_text.lower() or "/es" in clean_text.lower():
+                print(f"Matched feed post -> Title: {title} ({len(clean_text)} chars)")
+                print(f"Preview: {clean_text[:300]}")
+                return title, clean_text[:8000]
     except Exception as err:
-        print(f"Atom feed fallback triggered: {err}")
+        print(f"Atom feed check failed: {err}")
 
-    # 2. Fallback: Lightweight mobile HTML anchored on actual post-body div
-    if len(raw_html.strip()) < 100:
-        resp = requests.get(MOBILE_BLOG_URL, headers=headers, timeout=10)
-        resp.raise_for_status()
-        page_html = resp.text
+    # 2. Fallback: Mobile HTML (?m=1) anchored at "Outlook"
+    resp = requests.get(MOBILE_BLOG_URL, headers=headers, timeout=10)
+    resp.raise_for_status()
+    page_html = resp.text
+    m = re.search(r"Outlook\s+\d{1,2}/\d{1,2}", page_html, re.IGNORECASE)
+    if not m:
+        raise RuntimeError("Could not locate an Outlook post on Vern blog.")
 
-        m = re.search(r"<div[^>]+class=['\"][^'\"]*post-body[^'\"]*['\"][^>]*>", page_html, re.IGNORECASE)
-        if m:
-            raw_html = page_html[m.end() : m.end() + 12000]
-        else:
-            # Anchor directly at the first /ES or Outlook text block
-            m2 = re.search(r"(Outlook\s+\d{1,2}/\d{1,2}|/ES[A-Z]\d{2}\s+Value:)", page_html)
-            if m2:
-                raw_html = page_html[max(0, m2.start() - 300) : m2.start() + 12000]
-
+    raw_html = page_html[max(0, m.start() - 100) : m.start() + 12000]
     clean_text = re.sub(r"<[^>]{1,500}>", " ", raw_html)
     clean_text = html.unescape(re.sub(r"\s+", " ", clean_text)).strip()
-    print(f"Title: {title}")
-    print(f"Extracted ({len(clean_text)} chars): {clean_text[:400]}")
-
-    if len(clean_text) < 150:
-        raise RuntimeError("Could not extract post text from Vern blog; aborting before overwriting HTML.")
-
-    return title, clean_text[:8000]
+    print(f"Matched HTML post ({len(clean_text)} chars): {clean_text[:300]}")
+    return "Vern Morning Outlook", clean_text[:8000]
 
 
 def extract_roadmap(title: str, post_text: str) -> RoadmapData:
     today_pst = datetime.datetime.now(PST)
-    client = genai.Client(http_options={"timeout": 30000})  # 30-second timeout
+    client = genai.Client(http_options={"timeout": 30000})
 
     prompt = f"""
     Extract the Market Profile levels, macro context, and Scenarios A & B from this futures blog post.
@@ -119,15 +110,28 @@ def extract_roadmap(title: str, post_text: str) -> RoadmapData:
     {post_text}
     """
 
-    response = client.models.generate_content(
-        model="gemini-3.5-flash-lite",
-        contents=prompt,
-        config={
-            "response_mime_type": "application/json",
-            "response_schema": RoadmapData,
-        },
-    )
-    return RoadmapData.model_validate_json(response.text)
+    models_to_try = ["gemini-3.5-flash-lite", "gemini-2.5-flash-lite", "gemini-3-flash-preview"]
+    last_err = None
+
+    for model_name in models_to_try:
+        for attempt in range(2):
+            try:
+                response = client.models.generate_content(
+                    model=model_name,
+                    contents=prompt,
+                    config={
+                        "response_mime_type": "application/json",
+                        "response_schema": RoadmapData,
+                    },
+                )
+                print(f"Parsed successfully using {model_name}")
+                return RoadmapData.model_validate_json(response.text)
+            except Exception as err:
+                last_err = err
+                print(f"{model_name} attempt {attempt + 1} failed: {err}")
+                time.sleep(3)
+
+    raise RuntimeError(f"All Gemini models failed: {last_err}")
 
 
 def wrap_line(text: str, width: int = 72) -> str:
@@ -337,11 +341,9 @@ def main():
     if dated_filename not in existing_archives:
         existing_archives.append(dated_filename)
 
-    # Save dated file inside Vern/ subfolder (links relative to Vern/)
     with open(dated_path, "w", encoding="utf-8") as f:
         f.write(render_html(roadmap, existing_archives, link_prefix=""))
 
-    # Save latest copy at root index.html (links point into Vern/)
     with open("index.html", "w", encoding="utf-8") as f:
         f.write(render_html(roadmap, existing_archives, link_prefix="Vern/"))
 
