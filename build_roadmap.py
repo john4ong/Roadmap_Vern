@@ -13,7 +13,7 @@ from pydantic import BaseModel
 # Update this URL manually whenever Vern starts a new monthly page
 MONTH_URL = "https://verniman.blogspot.com/2009/12/"
 
-ATOM_UPDATED_URL = "https://verniman.blogspot.com/feeds/posts/default?orderby=updated&max-results=10"
+ATOM_FEED_URL = "https://verniman.blogspot.com/feeds/posts/default?orderby=updated&max-results=50"
 PST = ZoneInfo("America/Los_Angeles")
 
 
@@ -73,45 +73,58 @@ def _extract_top_of_page(page_html: str) -> str:
 def fetch_latest_post() -> tuple[str, str]:
     headers = {
         "User-Agent": "FeedFetcher-Google; (+http://www.google.com/feedfetcher.html)",
-        "Accept": "text/html,application/xhtml+xml,application/atom+xml;q=0.9,*/*;q=0.8",
+        "Accept": "application/atom+xml,text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
     }
     ns = {"atom": "http://www.w3.org/2005/Atom"}
+    target_slug = MONTH_URL.rstrip("/").replace("http://", "https://")
 
-    # 1. Primary: Fetch the configured MONTH_URL directly
-    try:
-        print(f"Fetching configured MONTH_URL: {MONTH_URL}")
-        resp = requests.get(MONTH_URL, headers=headers, timeout=15)
-        print(f"MONTH_URL status: {resp.status_code}, bytes: {len(resp.text)}")
-        if resp.status_code == 200:
-            clean_text = _extract_top_of_page(resp.text)
-            if len(clean_text) > 120:
-                print(f"Extracted top update ({len(clean_text)} chars): {clean_text[:350]}")
-                return f"Vern Update ({MONTH_URL})", clean_text[:6000]
-    except Exception as err:
-        print(f"Direct MONTH_URL fetch skipped: {err}")
+    # 1. Primary: Blogger Atom feed (always 200 OK, never 429 rate-limited)
+    print(f"Querying Blogger Atom feed for {target_slug}...")
+    feed_resp = requests.get(ATOM_FEED_URL, headers=headers, timeout=15)
+    print(f"Atom feed status: {feed_resp.status_code}, bytes: {len(feed_resp.text)}")
 
-    # 2. Fallback: Blogger Atom feed
-    print("Trying Blogger Atom feed fallback...")
-    feed_resp = requests.get(ATOM_UPDATED_URL, headers=headers, timeout=15)
-    print(f"Atom feed status: {feed_resp.status_code}")
-    feed_resp.raise_for_status()
+    if feed_resp.status_code == 200:
+        root = ET.fromstring(feed_resp.text)
+        entries = root.findall("atom:entry", ns)
+        print(f"Feed entries returned: {len(entries)}")
 
-    root = ET.fromstring(feed_resp.text)
-    for entry in root.findall("atom:entry", ns):
-        t_el = entry.find("atom:title", ns)
-        c_el = entry.find("atom:content", ns) or entry.find("atom:summary", ns)
-        title = (t_el.text or "").strip() if t_el is not None else "Vern Update"
-        raw_html = (c_el.text or "") if c_el is not None else ""
+        # First pass: look for exact URL match to MONTH_URL (e.g. /2009/12/)
+        for entry in entries:
+            links = [
+                el.attrib.get("href", "").replace("http://", "https://")
+                for el in entry.findall("atom:link", ns)
+            ]
+            if any(href.startswith(target_slug) for href in links):
+                t_el = entry.find("atom:title", ns)
+                c_el = entry.find("atom:content", ns) or entry.find("atom:summary", ns)
+                title = (t_el.text or "").strip() if t_el is not None else f"Vern ({target_slug})"
+                raw_html = (c_el.text or "") if c_el is not None else ""
+                clean_text = _clean_html(raw_html)
+                print(f"Matched MONTH_URL in Atom feed! Title={title!r}, total chars={len(clean_text)}")
+                if len(clean_text) > 100:
+                    print(f"Top preview: {clean_text[:350]}")
+                    return title, clean_text[:6000]
 
-        if any(skip in title.lower() for skip in ("market movers", "daily support", "disclaimer")):
-            continue
+        # Second pass: fallback to any feed entry containing Market Profile levels
+        for entry in entries:
+            t_el = entry.find("atom:title", ns)
+            c_el = entry.find("atom:content", ns) or entry.find("atom:summary", ns)
+            title = (t_el.text or "").strip() if t_el is not None else "Vern Update"
+            raw_html = (c_el.text or "") if c_el is not None else ""
+            clean_text = _clean_html(raw_html)
+            if "YVAH" in clean_text or "/ES Plan" in clean_text:
+                print(f"Matched Market Profile entry in feed: Title={title!r} ({len(clean_text)} chars)")
+                return title, clean_text[:6000]
 
-        clean_text = _clean_html(raw_html[:15000])
-        if len(clean_text) > 120:
-            print(f"Extracted from Atom feed ({len(clean_text)} chars): {clean_text[:350]}")
-            return title, clean_text[:6000]
-
-    raise RuntimeError(f"Could not extract latest update from {MONTH_URL} or Atom feed.")
+    # 2. Secondary fallback: Direct HTTP fetch of MONTH_URL
+    print(f"Trying direct fetch of {MONTH_URL}...")
+    resp = requests.get(MONTH_URL, headers=headers, timeout=15)
+    print(f"MONTH_URL status: {resp.status_code}")
+    resp.raise_for_status()
+    clean_text = _extract_top_of_page(resp.text)
+    if len(clean_text) < 100:
+        raise RuntimeError(f"Could not extract latest update from {MONTH_URL} or Atom feed.")
+    return f"Vern Update ({MONTH_URL})", clean_text[:6000]
 
 
 def extract_roadmap(title: str, post_text: str) -> RoadmapData:
