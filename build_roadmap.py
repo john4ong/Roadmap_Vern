@@ -73,65 +73,130 @@ def _extract_top_of_page(page_html: str) -> str:
 def fetch_latest_post() -> tuple[str, str]:
     headers = {
         "User-Agent": "FeedFetcher-Google; (+http://www.google.com/feedfetcher.html)",
-        "Accept": "application/atom+xml,text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
+        "Accept": "text/html,application/xhtml+xml,application/atom+xml;q=0.9,*/*;q=0.8",
     }
     ns = {"atom": "http://www.w3.org/2005/Atom"}
     target_slug = MONTH_URL.rstrip("/").replace("http://", "https://")
 
-    # 1. Primary: Blogger Atom feed (always 200 OK, never 429 rate-limited)
+    # 1. Primary: Direct fetch of MONTH_URL
+    try:
+        print(f"Fetching configured MONTH_URL: {MONTH_URL}")
+        resp = requests.get(MONTH_URL, headers=headers, timeout=15)
+        print(f"MONTH_URL status: {resp.status_code}, bytes: {len(resp.text)}")
+        if resp.status_code == 200:
+            clean_text = _extract_top_of_page(resp.text)
+            if len(clean_text) > 100:
+                print(f"Top preview: {clean_text[:350]}")
+                return f"Vern Update ({MONTH_URL})", clean_text[:6000]
+    except Exception as err:
+        print(f"Direct MONTH_URL fetch skipped: {err}")
+
+    # 2. Fallback: Blogger Atom feed
     print(f"Querying Blogger Atom feed for {target_slug}...")
     feed_resp = requests.get(ATOM_FEED_URL, headers=headers, timeout=15)
-    print(f"Atom feed status: {feed_resp.status_code}, bytes: {len(feed_resp.text)}")
+    print(f"Atom feed status: {feed_resp.status_code}")
+    feed_resp.raise_for_status()
 
-    if feed_resp.status_code == 200:
-        root = ET.fromstring(feed_resp.text)
-        entries = root.findall("atom:entry", ns)
-        print(f"Feed entries returned: {len(entries)}")
-
-        # First pass: look for exact URL match to MONTH_URL (e.g. /2009/12/)
-        for entry in entries:
-            links = [
-                el.attrib.get("href", "").replace("http://", "https://")
-                for el in entry.findall("atom:link", ns)
-            ]
-            if any(href.startswith(target_slug) for href in links):
-                t_el = entry.find("atom:title", ns)
-                c_el = entry.find("atom:content", ns) or entry.find("atom:summary", ns)
-                title = (t_el.text or "").strip() if t_el is not None else f"Vern ({target_slug})"
-                raw_html = (c_el.text or "") if c_el is not None else ""
-                clean_text = _clean_html(raw_html)
-                print(f"Matched MONTH_URL in Atom feed! Title={title!r}, total chars={len(clean_text)}")
-                if len(clean_text) > 100:
-                    print(f"Top preview: {clean_text[:350]}")
-                    return title, clean_text[:6000]
-
-        # Second pass: fallback to any feed entry containing Market Profile levels
-        for entry in entries:
+    root = ET.fromstring(feed_resp.text)
+    for entry in root.findall("atom:entry", ns):
+        links = [
+            el.attrib.get("href", "").replace("http://", "https://")
+            for el in entry.findall("atom:link", ns)
+        ]
+        if any(href.startswith(target_slug) for href in links):
             t_el = entry.find("atom:title", ns)
             c_el = entry.find("atom:content", ns) or entry.find("atom:summary", ns)
-            title = (t_el.text or "").strip() if t_el is not None else "Vern Update"
+            title = (t_el.text or "").strip() if t_el is not None else f"Vern ({target_slug})"
             raw_html = (c_el.text or "") if c_el is not None else ""
             clean_text = _clean_html(raw_html)
-            if "YVAH" in clean_text or "/ES Plan" in clean_text:
-                print(f"Matched Market Profile entry in feed: Title={title!r} ({len(clean_text)} chars)")
+            if len(clean_text) > 100:
                 return title, clean_text[:6000]
 
-    # 2. Secondary fallback: Direct HTTP fetch of MONTH_URL
-    print(f"Trying direct fetch of {MONTH_URL}...")
-    resp = requests.get(MONTH_URL, headers=headers, timeout=15)
-    print(f"MONTH_URL status: {resp.status_code}")
-    resp.raise_for_status()
-    clean_text = _extract_top_of_page(resp.text)
-    if len(clean_text) < 100:
-        raise RuntimeError(f"Could not extract latest update from {MONTH_URL} or Atom feed.")
-    return f"Vern Update ({MONTH_URL})", clean_text[:6000]
+    raise RuntimeError(f"Could not extract latest update from {MONTH_URL} or Atom feed.")
+
+
+def parse_roadmap_locally(post_text: str) -> RoadmapData:
+    """Zero-API fallback parser using Vern's exact Market Profile syntax."""
+    today_pst = datetime.datetime.now(PST)
+
+    def grab(pattern: str, default: str = "N/A") -> str:
+        m = re.search(pattern, post_text, re.IGNORECASE)
+        return m.group(1).strip() if m else default
+
+    contract = grab(r"\b(ES[HMUZ]\d{2})\b", "ESH27")
+    yvah = grab(r"\bYVAH\s+([0-9.]+)")
+    ypoc = grab(r"\bYPOC\s+([0-9.]+)")
+    yval = grab(r"\bYVAL\s+([0-9.]+)")
+    gap = grab(r"\bGAP\s+([0-9.]+)")
+    ivr = grab(r"\bIVR\s+([0-9.]+)")
+    yhod = grab(r"\bYHOD\s+([0-9.]+)")
+    ylod = grab(r"\bYLOD\s+([0-9.]+)")
+    onh = grab(r"\bONH\s+([0-9.]+)")
+    onl = grab(r"\bONL\s+([0-9.]+)")
+    pbt = grab(r"\bPBT\s+([0-9.]+)")
+
+    on_range = "N/A"
+    try:
+        if onh != "N/A" and onl != "N/A":
+            diff = round(float(onh) - float(onl), 2)
+            on_range = f"{int(diff) if diff.is_integer() else diff} pts"
+    except ValueError:
+        pass
+
+    plan_m = re.search(r"(/ES\s*Plan:.*?)(?=\bA\)\s*If)", post_text, re.IGNORECASE)
+    plan_intro = plan_m.group(1).strip() if plan_m else post_text[:280]
+
+    scen_a_m = re.search(r"(A\)\s*If.*?)(?=\bB\)\s*If)", post_text, re.IGNORECASE)
+    scenario_a_text = scen_a_m.group(1).strip() if scen_a_m else f"A) Acceptance above YPOC {ypoc} targets {yvah} and {yhod}."
+
+    scen_b_m = re.search(r"(B\)\s*If.*?)(?=(?:Outlook|Market Movers|ES[HMUZ]\d{2}\s*\(|$))", post_text, re.IGNORECASE)
+    scenario_b_text = scen_b_m.group(1).strip()[:360] if scen_b_m else f"B) Rejection below YPOC {ypoc} targets {yval} and {ylod}."
+
+    a_nodes = [f"{lbl} {val}" for lbl, val in [("ONH", onh), ("YVAH", yvah), ("YHOD", yhod)] if val != "N/A"]
+    b_nodes = [f"{lbl} {val}" for lbl, val in [("ONL", onl), ("YVAL", yval), ("YLOD", ylod)] if val != "N/A"]
+
+    return RoadmapData(
+        date_iso=today_pst.strftime("%Y-%m-%d"),
+        date_display=today_pst.strftime("%a %b %d, %Y"),
+        date_short=today_pst.strftime("%b %d, %Y").upper(),
+        contract=contract,
+        contract_note="Active front-month E-mini S&P 500",
+        yhod=yhod,
+        ylod=ylod,
+        onh=onh,
+        onl=onl,
+        on_range=on_range,
+        gap=gap,
+        overnight_inventory="SEE PLAYBOOK",
+        overnight_short="ACTIVE",
+        yesterday_summary=f"YVAH {yvah} / YVAL {yval}",
+        context_value=f"VALUE AREA {yval} - {yvah}",
+        yvah=yvah,
+        ypoc=ypoc,
+        yval=yval,
+        pbt=pbt,
+        pbt_note="",
+        pbt_magnet_label="",
+        ivr=ivr,
+        macro_bullets=[
+            f"Reference Value: YVAH {yvah} | YPOC {ypoc} | YVAL {yval}",
+            f"Overnight Range: ONH {onh} - ONL {onl} | GAP {gap} | IVR {ivr}",
+            "Parsed via local fallback parser (Gemini quota/timeout fallback)",
+        ],
+        plan_intro=plan_intro,
+        scenario_a_text=scenario_a_text,
+        scenario_b_text=scenario_b_text,
+        scenario_a_nodes=(a_nodes + ["", "", ""])[:3],
+        scenario_b_nodes=(b_nodes + ["", "", ""])[:3],
+        sidebar_notes=[f"GAP: {gap}", f"IVR: {ivr}", "Auto-parsed levels"],
+    )
 
 
 def extract_roadmap(title: str, post_text: str) -> RoadmapData:
     today_pst = datetime.datetime.now(PST)
     date_str = today_pst.strftime("%Y-%m-%d")
     display_str = today_pst.strftime("%a %b %d, %Y")
-    client = genai.Client(http_options={"timeout": 30000})
+    client = genai.Client(http_options={"timeout": 60000})
 
     prompt = f"""
     Extract ONLY the LATEST (top/most recent) daily morning update from this monthly trading log.
@@ -149,27 +214,26 @@ def extract_roadmap(title: str, post_text: str) -> RoadmapData:
     config = types.GenerateContentConfig(
         response_mime_type="application/json",
         response_schema=RoadmapData,
+        thinking_config=types.ThinkingConfig(thinking_budget=0),
     )
 
     models_to_try = ["gemini-3.5-flash-lite", "gemini-3.5-flash"]
-    last_err = None
 
     for model_name in models_to_try:
-        for attempt in range(2):
-            try:
-                response = client.models.generate_content(
-                    model=model_name,
-                    contents=prompt,
-                    config=config,
-                )
-                print(f"Parsed successfully using {model_name}")
-                return RoadmapData.model_validate_json(response.text)
-            except Exception as err:
-                last_err = err
-                print(f"{model_name} attempt {attempt + 1} failed: {err}")
-                time.sleep(3)
+        try:
+            response = client.models.generate_content(
+                model=model_name,
+                contents=prompt,
+                config=config,
+            )
+            print(f"Parsed successfully using {model_name}")
+            return RoadmapData.model_validate_json(response.text)
+        except Exception as err:
+            print(f"{model_name} failed: {err}")
+            time.sleep(2)
 
-    raise RuntimeError(f"All Gemini models failed: {last_err}")
+    print("Falling back to built-in regex parser...")
+    return parse_roadmap_locally(post_text)
 
 
 def wrap_line(text: str, width: int = 72) -> str:
