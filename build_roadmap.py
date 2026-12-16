@@ -2,139 +2,190 @@ import datetime
 import html
 import os
 import re
-import time
-import xml.etree.ElementTree as ET
 from zoneinfo import ZoneInfo
 import requests
-from google import genai
-from google.genai import types
 from pydantic import BaseModel
 
-# Update this URL manually whenever Vern starts a new monthly page
+# Configured target month archive URL
 MONTH_URL = "https://verniman.blogspot.com/2009/12/"
-
-ATOM_FEED_URL = "https://verniman.blogspot.com/feeds/posts/default?orderby=updated&max-results=50"
 PST = ZoneInfo("America/Los_Angeles")
 
 
 class RoadmapData(BaseModel):
-    date_iso: str                 # e.g. "2026-12-15"
-    date_display: str             # e.g. "Tue Dec 15, 2026"
-    date_short: str               # e.g. "DEC 15, 2026"
-    contract: str                 # e.g. "ESH27"
-    contract_note: str            # e.g. "Mar 2027 volume > ESZ26 Dec 2026"
-    pivot_full: str               # e.g. "YHOD 7130" or "HVE 7076" or "YPOC 7080"
-    pivot_value: str              # e.g. "7130" or "7076" or "7080"
-    yhod: str                     # e.g. "7200"
-    ylod: str                     # e.g. "7040"
-    onh: str                      # e.g. "7126"
-    onl: str                      # e.g. "7059"
-    on_range: str                 # e.g. "67 pts"
-    gap: str                      # e.g. "7067"
-    overnight_inventory: str      # e.g. "BALANCED (Moving within previous value)"
-    overnight_short: str          # e.g. "BALANCED"
-    yesterday_summary: str        # e.g. "BEARISH (PBT 6964)"
-    context_value: str            # e.g. "MOVING WITHIN PREVIOUS VALUE (YVAL - YVAH)"
-    yvah: str                     # e.g. "7157"
-    ypoc: str                     # e.g. "7080"
-    yval: str                     # e.g. "7050"
-    pbt: str                      # e.g. "6964"
-    pbt_note: str                 # e.g. "(Bearish close yesterday)"
-    pbt_magnet_label: str         # e.g. "(No upper magnets)"
-    ivr: str                      # e.g. "1224"
-    macro_bullets: list[str]      # 3 concise macro/catalyst lines
-    plan_intro: str               # Opening context paragraph before A) and B)
-    scenario_a_text: str          # Full Scenario A sentence
-    scenario_b_text: str          # Full Scenario B sentence
-    scenario_a_nodes: list[str]   # Exactly 3 short target labels, e.g. ["ONH 7126", "YVAH 7157", "YHOD 7200"]
-    scenario_b_nodes: list[str]   # Exactly 3 short target labels, e.g. ["ONL 7059", "YLOD 7040", "PBT 6964"]
-    sidebar_notes: list[str]      # 3 short lines for bottom-right card
+    date_iso: str
+    date_display: str
+    date_short: str
+    contract: str
+    contract_note: str
+    pivot_full: str
+    pivot_value: str
+    yhod: str
+    ylod: str
+    onh: str
+    onl: str
+    on_range: str
+    gap: str
+    overnight_inventory: str
+    overnight_short: str
+    yesterday_summary: str
+    context_value: str
+    yvah: str
+    ypoc: str
+    yval: str
+    pbt: str
+    pbt_note: str
+    pbt_magnet_label: str
+    ivr: str
+    macro_bullets: list[str]
+    plan_intro: str
+    scenario_a_text: str
+    scenario_b_text: str
+    session_note: str = ""
+    scenario_a_nodes: list[str]
+    scenario_b_nodes: list[str]
+    sidebar_notes: list[str]
 
 
 def _clean_html(raw: str) -> str:
-    txt = re.sub(r"<[^>]{1,500}>", " ", raw)
-    return html.unescape(re.sub(r"\s+", " ", txt)).strip()
+    txt = re.sub(r"<br\s*/?>", "\n", raw, flags=re.IGNORECASE)
+    txt = re.sub(r"</(p|div|li|h[1-6]|tr)>", "\n", txt, flags=re.IGNORECASE)
+    txt = re.sub(r"<[^>]{1,500}>", " ", txt)
+    txt = html.unescape(txt)
+    lines = [re.sub(r"[ \t]+", " ", line).strip() for line in txt.splitlines()]
+    return "\n".join(line for line in lines if line)
 
 
-def _extract_top_of_page(page_html: str) -> str:
-    m = re.search(r"<div[^>]+class=['\"][^'\"]*post-body[^'\"]*['\"][^>]*>", page_html, re.IGNORECASE)
-    if m:
-        top_html = page_html[m.end() : m.end() + 12000]
-    else:
-        idx = page_html.find("YVAH")
-        if idx == -1:
-            idx = page_html.find("/ES Plan")
-        if idx != -1:
-            top_html = page_html[max(0, idx - 1200) : idx + 8000]
-        else:
-            body_idx = page_html.lower().find("<body")
-            top_html = page_html[body_idx : body_idx + 15000] if body_idx != -1 else page_html[:15000]
-    return _clean_html(top_html)
+def _extract_top_of_page(raw_html: str) -> str:
+    m = re.search(
+        r"<div[^>]+class=['\"][^'\"]*post-body[^'\"]*['\"][^>]*>(.*?)</div>",
+        raw_html,
+        re.IGNORECASE | re.DOTALL,
+    )
+    snippet = m.group(1) if m else raw_html
+    return _clean_html(snippet)
+
+
+def _extract_year_month_bounds(month_url: str) -> tuple[str, str] | None:
+    m = re.search(r"/(20\d{2})/(1[0-2]|0?[1-9])/?$", month_url.strip())
+    if not m:
+        return None
+    year, month = int(m.group(1)), int(m.group(2))
+    start = f"{year:04d}-{month:02d}-01T00:00:00"
+    end = f"{year + 1:04d}-01-01T00:00:00" if month == 12 else f"{year:04d}-{month + 1:02d}-01T00:00:00"
+    return start, end
 
 
 def fetch_latest_post() -> tuple[str, str]:
     headers = {
         "User-Agent": "FeedFetcher-Google; (+http://www.google.com/feedfetcher.html)",
-        "Accept": "text/html,application/xhtml+xml,application/atom+xml;q=0.9,*/*;q=0.8",
+        "Accept": "application/json,application/atom+xml,text/html;q=0.9,*/*;q=0.8",
     }
-    ns = {"atom": "http://www.w3.org/2005/Atom"}
     target_slug = MONTH_URL.rstrip("/").replace("http://", "https://")
 
-    # 1. Primary: Direct fetch of MONTH_URL
+    # 1. Primary: Direct fetch of MONTH_URL (works locally; GitHub IPs often get 429)
     try:
         print(f"Fetching configured MONTH_URL: {MONTH_URL}")
         resp = requests.get(MONTH_URL, headers=headers, timeout=15)
         print(f"MONTH_URL status: {resp.status_code}, bytes: {len(resp.text)}")
         if resp.status_code == 200:
             clean_text = _extract_top_of_page(resp.text)
-            if len(clean_text) > 100 and ("YVAH" in clean_text or "/ES Plan" in clean_text):
+            if len(clean_text) > 100:
                 print(f"Top preview: {clean_text[:350]}")
                 return f"Vern Update ({MONTH_URL})", clean_text[:6000]
     except Exception as err:
         print(f"Direct MONTH_URL fetch skipped: {err}")
 
-    # 2. Fallback: Blogger Atom feeds (posts + pages)
-    fallback_entry = None
-    for feed_url in (
-        "https://verniman.blogspot.com/feeds/posts/default?orderby=updated&max-results=100",
-        "https://verniman.blogspot.com/feeds/pages/default?orderby=updated&max-results=100",
-    ):
-        print(f"Querying Blogger Atom feed: {feed_url}")
-        feed_resp = requests.get(feed_url, headers=headers, timeout=15)
-        print(f"Atom feed status: {feed_resp.status_code}")
-        if feed_resp.status_code != 200:
-            continue
+    # 2. Fallback: Blogger JSON Feeds (date-scoped to MONTH_URL + latest updated posts/pages)
+    feed_urls = []
+    bounds = _extract_year_month_bounds(MONTH_URL)
+    if bounds:
+        p_min, p_max = bounds
+        feed_urls.append(
+            f"https://verniman.blogspot.com/feeds/posts/default?alt=json&published-min={p_min}&published-max={p_max}&max-results=25"
+        )
+    feed_urls.extend([
+        "https://verniman.blogspot.com/feeds/posts/default?alt=json&orderby=updated&max-results=50",
+        "https://verniman.blogspot.com/feeds/pages/default?alt=json&orderby=updated&max-results=50",
+    ])
 
-        root = ET.fromstring(feed_resp.text)
-        for entry in root.findall("atom:entry", ns):
-            links = [
-                el.attrib.get("href", "").replace("http://", "https://")
-                for el in entry.findall("atom:link", ns)
-            ]
-            t_el = entry.find("atom:title", ns)
-            c_el = entry.find("atom:content", ns) or entry.find("atom:summary", ns)
-            title = (t_el.text or "").strip() if t_el is not None else f"Vern ({target_slug})"
-            raw_html = (c_el.text or "") if c_el is not None else ""
-            clean_text = _clean_html(raw_html)
+    keywords = ("YVAH", "VAH", "YPOC", "YVAL", "YHOD", "YLOD", "A)", "Scenario", "/ES")
+    best_fallback = None
 
-            if any(href.startswith(target_slug) for href in links) and len(clean_text) > 100:
-                print(f"Matched {target_slug} in Atom feed!")
-                return title, clean_text[:6000]
+    for feed_url in feed_urls:
+        try:
+            print(f"Querying Blogger JSON feed: {feed_url}")
+            f_resp = requests.get(feed_url, headers=headers, timeout=15)
+            print(f"Feed status: {f_resp.status_code}")
+            if f_resp.status_code != 200:
+                continue
 
-            if fallback_entry is None and len(clean_text) > 100 and ("YVAH" in clean_text or "/ES Plan" in clean_text):
-                fallback_entry = (title, clean_text[:6000])
+            data = f_resp.json()
+            entries = data.get("feed", {}).get("entry", [])
+            print(f"Entries returned: {len(entries)}")
 
-    if fallback_entry is not None:
-        print(f"Using latest Atom entry: {fallback_entry[0]}")
-        return fallback_entry
+            for entry in entries:
+                title = entry.get("title", {}).get("$t", "").strip() or f"Vern ({target_slug})"
+                raw_html = (
+                    entry.get("content", {}).get("$t")
+                    or entry.get("summary", {}).get("$t")
+                    or ""
+                )
+                links = [
+                    lnk.get("href", "").replace("http://", "https://")
+                    for lnk in entry.get("link", [])
+                ]
+                clean_text = _clean_html(raw_html)
+                print(f"  Entry: title={title!r}, len={len(clean_text)}, links={links[:2]}")
 
-    raise RuntimeError(f"Could not extract latest update from {MONTH_URL} or Atom feed.")
+                if len(clean_text) < 80:
+                    continue
+
+                if any(href.startswith(target_slug) for href in links) or "published-min=" in feed_url:
+                    print(f"Selected matching entry: {title}")
+                    return title, clean_text[:6000]
+
+                if best_fallback is None and any(k in clean_text for k in keywords):
+                    best_fallback = (title, clean_text[:6000])
+        except Exception as err:
+            print(f"Feed query error: {err}")
+
+    if best_fallback is not None:
+        print(f"Using keyword-matched fallback entry: {best_fallback[0]}")
+        return best_fallback
+
+    raise RuntimeError(f"Could not extract latest update from {MONTH_URL} or Blogger JSON feeds.")
+
+
+def _extract_latest_session_chunk(full_text: str) -> str:
+    anchors = list(
+        re.finditer(
+            r"(?:ES[HMUZ]\d{2}\s*\([^)]+\)|/ES\s*Plan:|(?:YVAH|VAH|YPOC|YVAL)\s+\d{4})",
+            full_text,
+            re.IGNORECASE,
+        )
+    )
+    if not anchors:
+        return full_text
+
+    first = anchors[0]
+    start = max(0, first.start() - 600)
+    if len(anchors) > 1:
+        second = anchors[1]
+        next_start = max(first.end(), second.start() - 600)
+        nl_end = full_text.find("\n", next_start, second.start())
+        end = nl_end if nl_end != -1 else next_start
+    else:
+        end = len(full_text)
+    return full_text[start:end].strip()
 
 
 def _extract_targets_from_scenario(text: str) -> list[str]:
     m = re.search(r"\b(?:buy|sell)\s+towards\s+([^.]+)", text, re.IGNORECASE)
     target_clause = m.group(1) if m else text
-    pairs = re.findall(r"\b([A-Za-z][A-Za-z0-9-]{1,10})\s+(\d{4}(?:\.\d+)?(?:\s*-\s*\d{4}(?:\.\d+)?)?)", target_clause)
+    pairs = re.findall(
+        r"\b([A-Za-z][A-Za-z0-9-]{1,10})\s+(\d{4}(?:\.\d+)?(?:\s*-\s*\d{4}(?:\.\d+)?)?)",
+        target_clause,
+    )
     nodes = []
     for lbl, val in pairs:
         if lbl.lower() in {"above", "below", "with", "both", "and", "towards", "if"}:
@@ -145,25 +196,35 @@ def _extract_targets_from_scenario(text: str) -> list[str]:
     return nodes[:3]
 
 
-def parse_roadmap_locally(post_text: str) -> RoadmapData:
-    """Zero-API fallback parser using Vern's exact Market Profile syntax."""
-    today_pst = datetime.datetime.now(PST)
+def parse_post_to_roadmap(title: str, post_text: str) -> RoadmapData:
+    chunk = _extract_latest_session_chunk(post_text)
+    now_pst = datetime.datetime.now(PST)
+    dt = now_pst.date()
+
+    m1 = re.search(r"\b(1[0-2]|0?[1-9])/(3[01]|[12]\d|0?[1-9])(?:/(20\d{2}))?\b", chunk[:450])
+    if m1:
+        month, day = int(m1.group(1)), int(m1.group(2))
+        year = int(m1.group(3)) if m1.group(3) and int(m1.group(3)) >= 2024 else dt.year
+        try:
+            dt = datetime.date(year, month, day)
+        except ValueError:
+            pass
 
     def grab(pattern: str, default: str = "N/A") -> str:
-        m = re.search(pattern, post_text, re.IGNORECASE)
+        m = re.search(pattern, chunk, re.IGNORECASE)
         return m.group(1).strip() if m else default
 
     contract = grab(r"\b(ES[HMUZ]\d{2})\b", "ESH27")
-    yvah = grab(r"\bYVAH\s+([0-9.]+)")
-    ypoc = grab(r"\bYPOC\s+([0-9.]+)")
-    yval = grab(r"\bYVAL\s+([0-9.]+)")
-    gap = grab(r"\bGAP\s+([0-9.]+)")
-    ivr = grab(r"\bIVR\s+([0-9.]+)")
-    yhod = grab(r"\bYHOD\s+([0-9.]+)")
-    ylod = grab(r"\bYLOD\s+([0-9.]+)")
-    onh = grab(r"\bONH\s+([0-9.]+)")
-    onl = grab(r"\bONL\s+([0-9.]+)")
-    pbt = grab(r"\bPBT\s+([0-9.]+)")
+    yvah = grab(r"\b(?:YVAH|VAH|YVHA|YAVH)\s*:?\s*([0-9]+(?:\.[0-9]+)?)")
+    ypoc = grab(r"\b(?:YPOC|POC)\s*:?\s*([0-9]+(?:\.[0-9]+)?)")
+    yval = grab(r"\b(?:YVAL|VAL)\s*:?\s*([0-9]+(?:\.[0-9]+)?)")
+    gap = grab(r"\bGAP\s*:?\s*([0-9]+(?:\.[0-9]+)?)")
+    ivr = grab(r"\bIVR\s*:?\s*([0-9]+(?:\.[0-9]+)?)")
+    yhod = grab(r"\bYHOD\s*:?\s*([0-9]+(?:\.[0-9]+)?)")
+    ylod = grab(r"\bYLOD\s*:?\s*([0-9]+(?:\.[0-9]+)?)")
+    onh = grab(r"\bONH\s*:?\s*([0-9]+(?:\.[0-9]+)?)")
+    onl = grab(r"\bONL\s*:?\s*([0-9]+(?:\.[0-9]+)?)")
+    pbt = grab(r"\bPBT\s*:?\s*([0-9]+(?:\.[0-9]+)?)")
 
     on_range = "N/A"
     try:
@@ -173,14 +234,33 @@ def parse_roadmap_locally(post_text: str) -> RoadmapData:
     except ValueError:
         pass
 
-    plan_m = re.search(r"(/ES\s*Plan:.*?)(?=\bA\)\s*If)", post_text, re.IGNORECASE)
-    plan_intro = plan_m.group(1).strip() if plan_m else post_text[:280]
+    plan_m = re.search(r"(/ES\s*Plan:.*?)(?=\bA\)\s*If)", chunk, re.IGNORECASE | re.DOTALL)
+    plan_intro = re.sub(r"\s+", " ", plan_m.group(1)).strip() if plan_m else re.sub(r"\s+", " ", chunk[:280])
 
-    scen_a_m = re.search(r"(A\)\s*If.*?)(?=\bB\)\s*If)", post_text, re.IGNORECASE)
-    scenario_a_text = scen_a_m.group(1).strip() if scen_a_m else f"A) Acceptance above YPOC {ypoc} targets {yvah} and {yhod}."
+    scen_a_m = re.search(r"(A\)\s*If.*?)(?=\bB\)\s*If)", chunk, re.IGNORECASE | re.DOTALL)
+    scenario_a_text = (
+        re.sub(r"\s+", " ", scen_a_m.group(1)).strip()
+        if scen_a_m
+        else f"A) Acceptance above YPOC {ypoc} targets {yvah} and {yhod}."
+    )
 
-    scen_b_m = re.search(r"(B\)\s*If.*?)(?=(?:Outlook|Market Movers|ES[HMUZ]\d{2}\s*\(|$))", post_text, re.IGNORECASE)
-    scenario_b_text = scen_b_m.group(1).strip()[:360] if scen_b_m else f"B) Rejection below YPOC {ypoc} targets {yval} and {ylod}."
+    scen_b_m = re.search(
+        r"(B\)\s*If.*?)(?=\b(?:Notes?\s*:|Market Movers|Outlook\s+\d{1,2}/\d{1,2}|ES[HMUZ]\d{2}\s*\(|$))",
+        chunk,
+        re.IGNORECASE | re.DOTALL,
+    )
+    scenario_b_text = (
+        re.sub(r"\s+", " ", scen_b_m.group(1)).strip()
+        if scen_b_m
+        else f"B) Rejection below YPOC {ypoc} targets {yval} and {ylod}."
+    )
+
+    note_m = re.search(
+        r"\b(Notes?\s*:.*?)(?=\b(?:Market Movers|Outlook\s+\d{1,2}/\d{1,2}|ES[HMUZ]\d{2}\s*\(|$))",
+        chunk,
+        re.IGNORECASE | re.DOTALL,
+    )
+    session_note = re.sub(r"\s+", " ", note_m.group(1)).strip() if note_m else ""
 
     piv_m = re.search(
         r"\b(?:above|below)\s+([A-Za-z][A-Za-z0-9-]{1,10})\s+(\d{4}(?:\.\d+)?)",
@@ -188,8 +268,8 @@ def parse_roadmap_locally(post_text: str) -> RoadmapData:
         re.IGNORECASE,
     )
     if piv_m:
+        pivot_full = f"{piv_m.group(1)} {piv_m.group(2)}"
         pivot_value = piv_m.group(2)
-        pivot_full = f"{piv_m.group(1)} {pivot_value}"
     else:
         pivot_value = ypoc if ypoc != "N/A" else gap
         pivot_full = f"YPOC {pivot_value}"
@@ -202,10 +282,20 @@ def parse_roadmap_locally(post_text: str) -> RoadmapData:
     if not b_nodes:
         b_nodes = [f"{lbl} {val}" for lbl, val in [("ONL", onl), ("YVAL", yval), ("YLOD", ylod)] if val != "N/A"]
 
+    combined_notes = (plan_intro + " " + scenario_b_text + " " + session_note).lower()
+    if "100% bearish" in combined_notes or "overnight looks bearish" in combined_notes:
+        on_short = "BEARISH"
+    elif "100% bullish" in combined_notes or "overnight looks bullish" in combined_notes:
+        on_short = "BULLISH"
+    elif "balanced" in combined_notes:
+        on_short = "BALANCED"
+    else:
+        on_short = "ACTIVE"
+
     return RoadmapData(
-        date_iso=today_pst.strftime("%Y-%m-%d"),
-        date_display=today_pst.strftime("%a %b %d, %Y"),
-        date_short=today_pst.strftime("%b %d, %Y").upper(),
+        date_iso=dt.isoformat(),
+        date_display=dt.strftime("%a %b %d, %Y"),
+        date_short=dt.strftime("%b %d, %Y").upper(),
         contract=contract,
         contract_note="Active front-month E-mini S&P 500",
         pivot_full=pivot_full,
@@ -217,7 +307,7 @@ def parse_roadmap_locally(post_text: str) -> RoadmapData:
         on_range=on_range,
         gap=gap,
         overnight_inventory="SEE PLAYBOOK",
-        overnight_short="ACTIVE",
+        overnight_short=on_short,
         yesterday_summary=f"YVAH {yvah} / YVAL {yval}",
         context_value=f"VALUE AREA {yval} - {yvah}",
         yvah=yvah,
@@ -230,61 +320,16 @@ def parse_roadmap_locally(post_text: str) -> RoadmapData:
         macro_bullets=[
             f"Reference Value: YVAH {yvah} | YPOC {ypoc} | YVAL {yval}",
             f"Critical Pivot : {pivot_full} | GAP {gap} | IVR {ivr}",
-            "Parsed via local fallback parser (Gemini quota/timeout fallback)",
+            f"Source: {title}",
         ],
         plan_intro=plan_intro,
         scenario_a_text=scenario_a_text,
         scenario_b_text=scenario_b_text,
+        session_note=session_note,
         scenario_a_nodes=(a_nodes + ["", "", ""])[:3],
         scenario_b_nodes=(b_nodes + ["", "", ""])[:3],
-        sidebar_notes=[f"Pivot: {pivot_full}", f"GAP: {gap} | IVR: {ivr}", "Auto-parsed levels"],
+        sidebar_notes=[f"Pivot: {pivot_full}", f"GAP: {gap} | IVR: {ivr}", "Automated 6:25 AM PST"],
     )
-
-
-def extract_roadmap(title: str, post_text: str) -> RoadmapData:
-    today_pst = datetime.datetime.now(PST)
-    date_str = today_pst.strftime("%Y-%m-%d")
-    display_str = today_pst.strftime("%a %b %d, %Y")
-    client = genai.Client(http_options={"timeout": 60000})
-
-    prompt = f"""
-    Extract ONLY the LATEST (top/most recent) daily morning update from this monthly trading log.
-    Ignore older days listed further down in the text.
-    Extract the Market Profile levels, macro context, and Scenarios A & B.
-    CRITICAL PIVOT RULE: Look at Scenarios A and B ("A) If market moves above <LEVEL> <PRICE>..." and "B) If market moves below <LEVEL> <PRICE>...").
-    Set pivot_full to that exact decision level and price (e.g., "YHOD 7130", "HVE 7076", or "YPOC 7080") and pivot_value to just its numeric price (e.g., "7130", "7076", or "7080"). Do NOT assume YPOC unless Scenarios A & B actually pivot on YPOC.
-    If a specific numeric field is missing in the latest update, use "N/A".
-    Use {date_str} ({display_str}) for date_iso / date_display if the year in the archive URL/header is obfuscated (e.g. 2009/2010), while preserving the actual current month/day of the latest update.
-    Ensure scenario_a_nodes and scenario_b_nodes each contain up to 3 concise target labels from Scenarios A & B (pad with "" if fewer than 3).
-
-    SOURCE: {title}
-    TOP OF PAGE CONTENT:
-    {post_text}
-    """
-
-    config = types.GenerateContentConfig(
-        response_mime_type="application/json",
-        response_schema=RoadmapData,
-        thinking_config=types.ThinkingConfig(thinking_budget=0),
-    )
-
-    models_to_try = ["gemini-3.5-flash-lite", "gemini-3.5-flash"]
-
-    for model_name in models_to_try:
-        try:
-            response = client.models.generate_content(
-                model=model_name,
-                contents=prompt,
-                config=config,
-            )
-            print(f"Parsed successfully using {model_name}")
-            return RoadmapData.model_validate_json(response.text)
-        except Exception as err:
-            print(f"{model_name} failed: {err}")
-            time.sleep(2)
-
-    print("Falling back to built-in regex parser...")
-    return parse_roadmap_locally(post_text)
 
 
 def wrap_line(text: str, width: int = 72) -> str:
@@ -301,11 +346,22 @@ def wrap_line(text: str, width: int = 72) -> str:
     return "\n".join(lines)
 
 
+def _render_target_node(cx: int, cy: int, label: str, fill: str, stroke: str) -> str:
+    if not label or not label.strip():
+        return ""
+    e_lbl = html.escape(label.strip())
+    return (
+        f'<circle cx="{cx}" cy="{cy}" r="5.5" fill="{fill}" stroke="{stroke}" stroke-width="2"/>'
+        f'<text x="{cx + 12}" y="{cy + 4}" fill="{stroke}" font-size="12.5" font-weight="700">{e_lbl}</text>'
+    )
+
+
 def render_roadmap_html(d: RoadmapData, archive_files: list[str]) -> str:
     a_nodes = (d.scenario_a_nodes + ["", "", ""])[:3]
     b_nodes = (d.scenario_b_nodes + ["", "", ""])[:3]
     s_notes = (d.sidebar_notes + ["", "", ""])[:3]
     macro_block = "\n".join(f"  - {line}" for line in d.macro_bullets[:4])
+    note_block = f"\n\n{wrap_line(d.session_note)}" if d.session_note.strip() else ""
 
     archive_links = " | ".join(
         f'<a href="{fn}" style="color:#58a6ff;text-decoration:none;">{fn.replace(".html","")}</a>'
@@ -362,7 +418,7 @@ def render_roadmap_html(d: RoadmapData, archive_files: list[str]) -> str:
 
 {e(wrap_line(d.scenario_a_text))}
 
-{e(wrap_line(d.scenario_b_text))}
+{e(wrap_line(d.scenario_b_text))}{e(note_block)}
 ================================================================</pre>
 
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 540" width="100%" style="max-width:820px;display:block;margin:18px auto 0 auto;border-radius:8px;border:1px solid #30363d;background:#0d131a;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;">
@@ -388,7 +444,6 @@ def render_roadmap_html(d: RoadmapData, archive_files: list[str]) -> str:
   </defs>
 
   <rect width="860" height="540" fill="url(#bgGrad)"/>
-
   <rect x="20" y="14" width="820" height="24" rx="4" fill="#17212e" stroke="#2d3b4e"/>
   <text x="32" y="30" fill="#cbd5e1" font-size="11" font-weight="600" letter-spacing="0.4">CONTEXT: {e(d.context_value)}  |  YESTERDAY: {e(d.yesterday_summary)}  |  OVERNIGHT: {e(d.overnight_short)}</text>
 
@@ -407,11 +462,13 @@ def render_roadmap_html(d: RoadmapData, archive_files: list[str]) -> str:
 
   <text x="38" y="142" fill="#4ade80" font-size="15" font-weight="800">SCENARIO A:</text>
   <text x="38" y="162" fill="#86efac" font-size="14" font-weight="700">ACCEPTANCE ABOVE PIVOT [&gt; {e(d.pivot_value)}]</text>
-  <text x="38" y="180" fill="#cbd5e1" font-size="11.5">CONFIRMATION: Bullish CVD rising, VIX declining, holding above {e(d.pivot_full)}</text>
+  <text x="38" y="180" fill="#cbd5e1" font-size="11.5">CONFIRMATION: Bullish CVD rising, VIX declining,</text>
+  <text x="38" y="196" fill="#cbd5e1" font-size="11.5">holding above {e(d.pivot_full)}</text>
 
-  <text x="38" y="458" fill="#f87171" font-size="15" font-weight="800">SCENARIO B:</text>
-  <text x="38" y="478" fill="#fca5a5" font-size="14" font-weight="700">REJECTION BELOW PIVOT [&lt; {e(d.pivot_value)}]</text>
-  <text x="38" y="496" fill="#cbd5e1" font-size="11.5">CONFIRMATION: Bearish CVD selling, VIX spiking, failure below {e(d.pivot_full)}</text>
+  <text x="38" y="452" fill="#f87171" font-size="15" font-weight="800">SCENARIO B:</text>
+  <text x="38" y="472" fill="#fca5a5" font-size="14" font-weight="700">REJECTION BELOW PIVOT [&lt; {e(d.pivot_value)}]</text>
+  <text x="38" y="490" fill="#cbd5e1" font-size="11.5">CONFIRMATION: Bearish CVD selling, VIX spiking,</text>
+  <text x="38" y="506" fill="#cbd5e1" font-size="11.5">failure below {e(d.pivot_full)}</text>
 
   <text x="155" y="276" text-anchor="middle" fill="#facc15" font-size="11" font-weight="700" letter-spacing="0.5">CRITICAL DECISION ZONE</text>
   <rect x="78" y="284" width="154" height="72" rx="6" fill="#1c2127" stroke="#eab308" stroke-width="1.8"/>
@@ -419,23 +476,23 @@ def render_roadmap_html(d: RoadmapData, archive_files: list[str]) -> str:
   <text x="155" y="320" text-anchor="middle" fill="#ffffff" font-size="12.5" font-weight="800">{e(d.pivot_full)}</text>
   <text x="155" y="343" text-anchor="middle" fill="#cbd5e1" font-size="11">GAP: {e(d.gap)} | IVR: {e(d.ivr)}</text>
 
-  <path d="M 232 312 C 258 312, 265 262, 305 256 C 345 250, 365 202, 405 178"
+  <path d="M 232 312 C 260 312, 268 268, 308 262 C 348 256, 368 214, 405 194"
         fill="none" stroke="#4ade80" stroke-width="3.2" marker-end="url(#arrowGreen)"/>
-  <circle cx="275" cy="290" r="5.5" fill="#162825" stroke="#4ade80" stroke-width="2"/><text x="287" y="294" fill="#4ade80" font-size="12.5" font-weight="700">{e(a_nodes[0])}</text>
-  <circle cx="340" cy="232" r="5.5" fill="#162825" stroke="#4ade80" stroke-width="2"/><text x="352" y="236" fill="#4ade80" font-size="12.5" font-weight="700">{e(a_nodes[1])}</text>
-  <circle cx="410" cy="175" r="5.5" fill="#162825" stroke="#4ade80" stroke-width="2"/><text x="422" y="179" fill="#4ade80" font-size="12.5" font-weight="700">{e(a_nodes[2])}</text>
-  <rect x="462" y="205" width="132" height="36" rx="4" fill="#132a22" stroke="#22c55e"/>
-  <text x="470" y="220" fill="#86efac" font-size="10.5" font-weight="700">BUY toward magnets</text>
-  <text x="470" y="234" fill="#cbd5e1" font-size="10">&amp; value expansion</text>
+  {_render_target_node(275, 292, a_nodes[0], "#162825", "#4ade80")}
+  {_render_target_node(340, 240, a_nodes[1], "#162825", "#4ade80")}
+  {_render_target_node(410, 191, a_nodes[2], "#162825", "#4ade80")}
+  <rect x="462" y="218" width="132" height="36" rx="4" fill="#132a22" stroke="#22c55e"/>
+  <text x="470" y="233" fill="#86efac" font-size="10.5" font-weight="700">BUY toward magnets</text>
+  <text x="470" y="247" fill="#cbd5e1" font-size="10">&amp; value expansion</text>
 
-  <path d="M 232 328 C 258 328, 265 382, 305 392 C 345 402, 365 445, 405 466"
+  <path d="M 232 328 C 260 328, 268 376, 308 384 C 348 392, 368 430, 405 448"
         fill="none" stroke="#f87171" stroke-width="3.2" marker-end="url(#arrowRed)"/>
-  <circle cx="275" cy="365" r="5.5" fill="#2a161b" stroke="#f87171" stroke-width="2"/><text x="287" y="369" fill="#f87171" font-size="12.5" font-weight="700">{e(b_nodes[0])}</text>
-  <circle cx="340" cy="415" r="5.5" fill="#2a161b" stroke="#f87171" stroke-width="2"/><text x="352" y="419" fill="#f87171" font-size="12.5" font-weight="700">{e(b_nodes[1])}</text>
-  <circle cx="410" cy="468" r="5.5" fill="#2a161b" stroke="#f87171" stroke-width="2"/><text x="422" y="472" fill="#f87171" font-size="12.5" font-weight="700">{e(b_nodes[2])}</text>
-  <rect x="462" y="405" width="132" height="36" rx="4" fill="#2b1418" stroke="#ef4444"/>
-  <text x="470" y="420" fill="#fca5a5" font-size="10.5" font-weight="700">SELL toward magnets</text>
-  <text x="470" y="434" fill="#cbd5e1" font-size="10">&amp; downside extension</text>
+  {_render_target_node(275, 362, b_nodes[0], "#2a161b", "#f87171")}
+  {_render_target_node(340, 406, b_nodes[1], "#2a161b", "#f87171")}
+  {_render_target_node(410, 450, b_nodes[2], "#2a161b", "#f87171")}
+  <rect x="462" y="392" width="132" height="36" rx="4" fill="#2b1418" stroke="#ef4444"/>
+  <text x="470" y="407" fill="#fca5a5" font-size="10.5" font-weight="700">SELL toward magnets</text>
+  <text x="470" y="421" fill="#cbd5e1" font-size="10">&amp; downside extension</text>
 
   <rect x="622" y="114" width="218" height="408" rx="6" fill="#141d29" stroke="#2b394d"/>
   <text x="640" y="142" fill="#f8fafc" font-size="14" font-weight="800">MARKET PROFILE</text>
@@ -485,7 +542,7 @@ def render_roadmap_html(d: RoadmapData, archive_files: list[str]) -> str:
 """
 
 
-def render_archive_index(archive_files: list[str], latest_roadmap: RoadmapData) -> str:
+def render_archive_index(archive_files: list[str], latest_date_iso: str) -> str:
     sorted_files = sorted(archive_files, reverse=True)
     e = html.escape
 
@@ -498,7 +555,7 @@ def render_archive_index(archive_files: list[str], latest_roadmap: RoadmapData) 
         except ValueError:
             nice_date = date_label
 
-        is_latest = fn == f"Vern_{latest_roadmap.date_iso}.html"
+        is_latest = fn == f"Vern_{latest_date_iso}.html"
         badge = '<span class="badge">LATEST</span>' if is_latest else ""
         rows.append(
             f'<a class="row" href="{e(fn)}">'
@@ -546,7 +603,7 @@ def render_archive_index(archive_files: list[str], latest_roadmap: RoadmapData) 
         <h1>Vern Morning Roadmaps</h1>
         <div class="sub">{len(sorted_files)} archived session(s) &bull; Updated automatically weekdays at 6:25 AM PST</div>
       </div>
-      <a class="btn" href="Vern_{e(latest_roadmap.date_iso)}.html">Open Latest ({e(latest_roadmap.date_iso)}) &rarr;</a>
+      <a class="btn" href="Vern_{e(latest_date_iso)}.html">Open Latest ({e(latest_date_iso)}) &rarr;</a>
     </div>
 
     <div class="card">
@@ -578,29 +635,29 @@ function filterRows() {{
 
 
 def main():
-    title, post_text = fetch_latest_post()
-    roadmap = extract_roadmap(title, post_text)
-
     output_dir = "Vern"
     os.makedirs(output_dir, exist_ok=True)
 
-    dated_filename = f"Vern_{roadmap.date_iso}.html"
-    dated_path = os.path.join(output_dir, dated_filename)
+    title, post_text = fetch_latest_post()
+    data = parse_post_to_roadmap(title, post_text)
 
-    existing_archives = [
+    all_files = {
         f for f in os.listdir(output_dir) if f.startswith("Vern_") and f.endswith(".html")
-    ]
-    if dated_filename not in existing_archives:
-        existing_archives.append(dated_filename)
+    }
+    target_filename = f"Vern_{data.date_iso}.html"
+    all_files.add(target_filename)
+    sorted_files = sorted(all_files, reverse=True)
 
-    with open(dated_path, "w", encoding="utf-8") as f:
-        f.write(render_roadmap_html(roadmap, existing_archives))
+    out_path = os.path.join(output_dir, target_filename)
+    with open(out_path, "w", encoding="utf-8") as f:
+        f.write(render_roadmap_html(data, sorted_files))
+    print(f"Wrote {out_path} (Pivot={data.pivot_full} | A={data.scenario_a_nodes} | B={data.scenario_b_nodes})")
 
-    archive_index_path = os.path.join(output_dir, "index.html")
-    with open(archive_index_path, "w", encoding="utf-8") as f:
-        f.write(render_archive_index(existing_archives, roadmap))
-
-    print(f"Generated {dated_path} (Pivot={roadmap.pivot_full}) and updated {archive_index_path}")
+    latest_date = sorted_files[0].replace("Vern_", "").replace(".html", "")
+    index_path = os.path.join(output_dir, "index.html")
+    with open(index_path, "w", encoding="utf-8") as f:
+        f.write(render_archive_index(sorted_files, latest_date))
+    print(f"Updated {index_path} with {len(sorted_files)} file(s).")
 
 
 if __name__ == "__main__":
