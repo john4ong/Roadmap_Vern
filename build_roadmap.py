@@ -142,23 +142,27 @@ def fetch_latest_post() -> tuple[str, str]:
 def _extract_latest_session_chunk(full_text: str) -> str:
     anchors = list(
         re.finditer(
-            r"(?:ES[HMUZ]\d{2}\s*\([^)]+\)|/ES\s*Plan:|(?:YVAH|VAH|YPOC|YVAL)\s+\d{4})",
+            r"(?:ES[HMUZ]\d{2}\s*\([^)]+\)|/ES\s*Plan:|(?:YVAH|VAH|YPOC|YVAL)\s*:?\s*\d{4})",
             full_text,
             re.IGNORECASE,
         )
     )
     if not anchors:
-        return full_text
+        return full_text[:8000]
 
     first = anchors[0]
     start = max(0, first.start() - 600)
     if len(anchors) > 1:
         second = anchors[1]
-        next_start = max(first.end(), second.start() - 600)
-        nl_end = full_text.find("\n", next_start, second.start())
-        end = nl_end if nl_end != -1 else next_start
+        # Only cut at the second anchor if it's genuinely a separate day's block (>400 chars away)
+        if second.start() - first.start() > 400:
+            next_start = max(first.end(), second.start() - 600)
+            nl_end = full_text.find("\n", next_start, second.start())
+            end = nl_end if nl_end != -1 else next_start
+        else:
+            end = min(len(full_text), start + 8000)
     else:
-        end = len(full_text)
+        end = min(len(full_text), start + 8000)
     return full_text[start:end].strip()
 
 
@@ -621,12 +625,18 @@ def main():
     output_dir = "Vern"
     os.makedirs(output_dir, exist_ok=True)
 
-    title, post_text = fetch_latest_post()
+ title, post_text = fetch_latest_post()
     data = parse_post_to_roadmap(title, post_text)
+
+    # Fallback: if the chunk slice missed the levels, parse the top 8,000 chars of the post directly
+    if data.yvah == "N/A" and data.ypoc == "N/A" and data.yval == "N/A" and data.yhod == "N/A":
+        print("First slice had no Market Profile levels; retrying on top 8,000 chars of post...")
+        data = parse_post_to_roadmap(title, post_text[:8000])
 
     # Guard: Never write an empty N/A roadmap if Vern only posted a macro Outlook without levels
     if data.yvah == "N/A" and data.ypoc == "N/A" and data.yval == "N/A" and data.yhod == "N/A":
         print(f"Skipping {data.date_iso}: top post ('{title}') has no Market Profile levels yet.")
+        print(f"Debug preview:\n{post_text[:600]}")
         return
 
     all_files = {
