@@ -400,7 +400,6 @@ def render_roadmap_html(d: RoadmapData, archive_files: list[str]) -> str:
   MACRO &amp; CATALYST CONTEXT
 {e(macro_block)}
 ----------------------------------------------------------------
-  SESSION PLAYBOOK &amp; AUCTION SCENARIOS
 {e(wrap_line(d.plan_intro))}
 
 {e(wrap_line(d.scenario_a_text))}
