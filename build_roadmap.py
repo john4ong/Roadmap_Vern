@@ -625,7 +625,7 @@ def main():
     output_dir = "Vern"
     os.makedirs(output_dir, exist_ok=True)
 
- title, post_text = fetch_latest_post()
+    title, post_text = fetch_latest_post()
     data = parse_post_to_roadmap(title, post_text)
 
     # Fallback: if the chunk slice missed the levels, parse the top 8,000 chars of the post directly
