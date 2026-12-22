@@ -2,8 +2,9 @@ name: Daily Vern Morning Roadmap
 
 on:
   schedule:
-    # Runs Monday-Friday at 14:25 UTC (6:25 AM PST)
+    # Runs Monday-Friday at 14:25 UTC (6:25 AM PST) and backup at 14:45 UTC (6:45 AM PST)
     - cron: '25 14 * * 1-5'
+    - cron: '45 14 * * 1-5'
   workflow_dispatch: # Allows manual testing anytime from the Actions tab
 
 permissions:
@@ -23,11 +24,9 @@ jobs:
           python-version: '3.11'
 
       - name: Install dependencies
-        run: pip install requests google-genai pydantic
+        run: pip install requests pydantic
 
       - name: Generate daily roadmap HTML
-        env:
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: python build_roadmap.py
 
       - name: Commit and push updated HTML
