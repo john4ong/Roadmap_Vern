@@ -221,8 +221,22 @@ def parse_post_to_roadmap(title: str, post_text: str) -> RoadmapData:
     except ValueError:
         pass
 
-    plan_m = re.search(r"(/ES\s*Plan:.*?)(?=\bA\)\s*If)", chunk, re.IGNORECASE | re.DOTALL)
-    plan_intro = re.sub(r"\s+", " ", plan_m.group(1)).strip() if plan_m else re.sub(r"\s+", " ", chunk[:280])
+    # Extract ONLY the /ES Plan: paragraph up to "A) If market"
+    m_plan = re.search(
+        r"(/ES\s*Plan\s*:.*?)(?=\s*A\)\s*If\s+market)",
+        chunk,
+        re.IGNORECASE | re.DOTALL,
+    )
+    if m_plan:
+        plan_intro = " ".join(m_plan.group(1).split())
+    else:
+        # Fallback: search the full post_text in case chunk started after /ES Plan:
+        m_plan_full = re.search(
+            r"(/ES\s*Plan\s*:.*?)(?=\s*A\)\s*If\s+market)",
+            post_text,
+            re.IGNORECASE | re.DOTALL,
+        )
+        plan_intro = " ".join(m_plan_full.group(1).split()) if m_plan_full else ""
 
     scen_a_m = re.search(r"(A\)\s*If.*?)(?=\bB\)\s*If)", chunk, re.IGNORECASE | re.DOTALL)
     scenario_a_text = (
